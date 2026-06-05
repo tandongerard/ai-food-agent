@@ -531,9 +531,12 @@ body {
   background: var(--bg-panel);
   border: 1px solid var(--border-medium);
   border-radius: var(--radius-xl);
-  padding: 40px;
+  padding: 32px;
   max-width: 480px;
   width: 90%;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
   box-shadow: var(--shadow-lg);
   animation: slide-up 0.4s var(--ease-smooth);
 }

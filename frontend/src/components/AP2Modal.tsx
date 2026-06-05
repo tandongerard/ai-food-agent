@@ -70,7 +70,7 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
           transition={{ type: 'spring', damping: 25, stiffness: 300 }}
         >
           {/* AP2 Header */}
-          <div className="flex items-center gap-3 mb-6">
+          <div className="flex items-center gap-3 mb-4 flex-shrink-0">
             <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-accent-purple to-accent-purple-light flex items-center justify-center">
               <Shield className="w-6 h-6 text-white" />
             </div>
@@ -81,7 +81,7 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
           </div>
 
           {/* Integration Logos Flow */}
-          <div className="flex items-center justify-center gap-6 mb-8 py-4 bg-white/[0.02] rounded-xl border border-white/[0.04]">
+          <div className="flex items-center justify-center gap-6 mb-4 py-3 bg-white/[0.02] rounded-xl border border-white/[0.04] flex-shrink-0">
             {/* Google */}
             <div className="flex flex-col items-center gap-2">
               <div className="w-12 h-12 rounded-full bg-white flex items-center justify-center shadow-lg">
@@ -124,113 +124,164 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
             </div>
           </div>
 
-          {!isApproving ? (
-            <>
-              {/* Transaction Details */}
-              <div className="space-y-3 mb-6">
-                {isFeast ? (
-                  <>
-                    <DetailRow icon={Store} label="Feast" value={`${feastOrders!.length} Restaurants`} />
-                    <DetailRow icon={User} label="Agent" value="MealOS" />
-                    <DetailRow icon={CreditCard} label="Payment" value={feastOrders![0]?.paymentMethod || paymentMethod || 'Auto'} />
-                  </>
-                ) : (
-                  <>
-                    <DetailRow icon={Store} label="Merchant" value={merchant} />
-                    <DetailRow icon={Package} label="Item" value={item} />
-                    {coupon && (
-                      <DetailRow
-                        icon={() => (
-                          <div className="w-4 h-4 rounded bg-accent-swiggy/20 flex items-center justify-center">
-                            <span className="text-[10px] text-accent-swiggy font-bold">%</span>
-                          </div>
-                        )}
-                        label="Coupon Applied"
-                        value={coupon}
-                        valueClass="text-accent-swiggy font-medium"
-                      />
-                    )}
-                    <DetailRow icon={User} label="Agent" value="MealOS" />
-                    <DetailRow icon={CreditCard} label="Payment" value={paymentMethod || 'Auto'} />
-                  </>
-                )}
-              </div>
-
-              {/* Feast Order Cards */}
-              {isFeast && (
+          {/* Scrollable Content Container */}
+          <div className="flex-1 overflow-y-auto pr-1 mb-4">
+            {!isApproving ? (
+              <>
+                {/* Transaction Details */}
                 <div className="space-y-3 mb-6">
-                  {feastOrders!.map((fo, i) => (
-                    <div key={i} className="bg-void/60 rounded-xl p-3 border border-white/[0.06]">
-                      <div className="flex justify-between items-center mb-2">
-                        <div className="flex items-center gap-2">
-                          <div className="w-6 h-6 rounded-md bg-accent-swiggy/15 flex items-center justify-center">
-                            <Store size={12} color="#FC8019" />
-                          </div>
-                          <span className="text-sm font-semibold text-ink-primary">{fo.restaurant}</span>
-                        </div>
-                        <span className="text-[10px] text-ink-tertiary">{fo.eta} min</span>
-                      </div>
-                      <div className="space-y-1">
-                        {fo.items.map((it, j) => (
-                          <div key={j} className="flex justify-between text-xs">
-                            <span className="text-ink-secondary">{it.quantity}× {it.name}</span>
-                            <span className="text-ink-primary font-mono">₹{(it.price * it.quantity).toFixed(0)}</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="border-t border-white/[0.04] mt-2 pt-2 flex justify-between">
-                        <span className="text-xs text-ink-tertiary">Subtotal</span>
-                        <span className="text-sm font-bold text-accent-swiggy font-mono">₹{fo.subtotal.toFixed(0)}</span>
-                      </div>
-                      {fo.delay > 0 && (
-                        <div className="text-[10px] text-ink-tertiary mt-1">⏱ Placing {fo.delay} min after approval</div>
+                  {isFeast ? (
+                    <>
+                      <DetailRow icon={Store} label="Feast" value={`${feastOrders!.length} Restaurants`} />
+                      <DetailRow icon={User} label="Agent" value="MealOS" />
+                      <DetailRow icon={CreditCard} label="Payment" value={feastOrders![0]?.paymentMethod || paymentMethod || 'Auto'} />
+                    </>
+                  ) : (
+                    <>
+                      <DetailRow icon={Store} label="Merchant" value={merchant} />
+                      <DetailRow icon={Package} label="Item" value={item} />
+                      {coupon && (
+                        <DetailRow
+                          icon={() => (
+                            <div className="w-4 h-4 rounded bg-accent-swiggy/20 flex items-center justify-center">
+                              <span className="text-[10px] text-accent-swiggy font-bold">%</span>
+                            </div>
+                          )}
+                          label="Coupon Applied"
+                          value={coupon}
+                          valueClass="text-accent-swiggy font-medium"
+                        />
                       )}
-                    </div>
-                  ))}
+                      <DetailRow icon={User} label="Agent" value="MealOS" />
+                      <DetailRow icon={CreditCard} label="Payment" value={paymentMethod || 'Auto'} />
+                    </>
+                  )}
                 </div>
-              )}
 
-              {/* Amount — Feast shows grand total, single shows normal */}
-              <div className="bg-void/60 rounded-xl p-4 mb-6 border border-white/[0.06]">
-                {!isFeast && (
-                  <>
-                    <div className="flex justify-between items-center mb-2">
-                      <span className="text-xs text-ink-tertiary">Total Amount</span>
-                      <span className="text-sm text-ink-secondary font-medium">₹{amount}</span>
-                    </div>
-                    {discount && discount > 0 ? (
-                      <div className="flex justify-between items-center mb-2">
-                        <span className="text-xs text-ink-tertiary">Item Discount</span>
-                        <span className="text-sm text-accent-swiggy font-medium">-₹{discount}</span>
+                {/* Feast Order Cards */}
+                {isFeast && (
+                  <div className="space-y-3 mb-6">
+                    {feastOrders!.map((fo, i) => (
+                      <div key={i} className="bg-void/60 rounded-xl p-3 border border-white/[0.06]">
+                        <div className="flex justify-between items-center mb-2">
+                          <div className="flex items-center gap-2">
+                            <div className="w-6 h-6 rounded-md bg-accent-swiggy/15 flex items-center justify-center">
+                              <Store size={12} color="#FC8019" />
+                            </div>
+                            <span className="text-sm font-semibold text-ink-primary">{fo.restaurant}</span>
+                          </div>
+                          <span className="text-[10px] text-ink-tertiary">{fo.eta} min</span>
+                        </div>
+                        <div className="space-y-1">
+                          {fo.items.map((it, j) => (
+                            <div key={j} className="flex justify-between text-xs">
+                              <span className="text-ink-secondary">{it.quantity}× {it.name}</span>
+                              <span className="text-ink-primary font-mono">₹{(it.price * it.quantity).toFixed(0)}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="border-t border-white/[0.04] mt-2 pt-2 flex justify-between">
+                          <span className="text-xs text-ink-tertiary">Subtotal</span>
+                          <span className="text-sm font-bold text-accent-swiggy font-mono">₹{fo.subtotal.toFixed(0)}</span>
+                        </div>
+                        {fo.delay > 0 && (
+                          <div className="text-[10px] text-ink-tertiary mt-1">⏱ Placing {fo.delay} min after approval</div>
+                        )}
                       </div>
-                    ) : null}
-                    {otherCharges > 0.01 ? (
-                      <div className="flex justify-between items-center mb-3">
-                        <span className="text-xs text-ink-tertiary">GST & Other Charges</span>
-                        <span className="text-sm text-ink-secondary font-medium">₹{otherCharges.toFixed(2)}</span>
-                      </div>
-                    ) : null}
-                  </>
+                    ))}
+                  </div>
                 )}
-                <div className={`${!isFeast ? 'border-t border-white/[0.06] pt-3' : ''} flex flex-col items-center`}>
-                  <span className="text-xs text-ink-tertiary block mb-1">{isFeast ? 'Grand Total' : 'To Pay'}</span>
-                  <span className="text-4xl font-black gradient-text-swiggy">₹{isFeast ? (feastGrandTotal || 0).toFixed(0) : finalAmount}</span>
-                  <span className="text-xs text-ink-secondary block mt-2">
-                    {isFeast
-                      ? `All arriving in ~${alignedEta || 30} min`
-                      : `Est. delivery: ${deliveryTime} min`}
-                  </span>
-                </div>
-              </div>
 
+                {/* Amount — Feast shows grand total, single shows normal */}
+                <div className="bg-void/60 rounded-xl p-4 border border-white/[0.06]">
+                  {!isFeast && (
+                    <>
+                      <div className="flex justify-between items-center mb-2">
+                        <span className="text-xs text-ink-tertiary">Total Amount</span>
+                        <span className="text-sm text-ink-secondary font-medium">₹{amount}</span>
+                      </div>
+                      {discount && discount > 0 ? (
+                        <div className="flex justify-between items-center mb-2">
+                          <span className="text-xs text-ink-tertiary">Item Discount</span>
+                          <span className="text-sm text-accent-swiggy font-medium">-₹{discount}</span>
+                        </div>
+                      ) : null}
+                      {otherCharges > 0.01 ? (
+                        <div className="flex justify-between items-center mb-3">
+                          <span className="text-xs text-ink-tertiary">GST & Other Charges</span>
+                          <span className="text-sm text-ink-secondary font-medium">₹{otherCharges.toFixed(2)}</span>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                  <div className={`${!isFeast ? 'border-t border-white/[0.06] pt-3' : ''} flex flex-col items-center`}>
+                    <span className="text-xs text-ink-tertiary block mb-1">{isFeast ? 'Grand Total' : 'To Pay'}</span>
+                    <span className="text-4xl font-black gradient-text-swiggy">₹{isFeast ? (feastGrandTotal || 0).toFixed(0) : finalAmount}</span>
+                    <span className="text-xs text-ink-secondary block mt-2">
+                      {isFeast
+                        ? `All arriving in ~${alignedEta || 30} min`
+                        : `Est. delivery: ${deliveryTime} min`}
+                    </span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              /* Verification Steps */
+              <div className="space-y-4">
+                <p className="text-sm text-ink-secondary text-center mb-6">
+                  Processing authorization...
+                </p>
+                {verificationSteps.map((step, i) => (
+                  <motion.div
+                    key={i}
+                    className="flex items-center gap-3 py-2"
+                    initial={{ opacity: 0, x: -12 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{ delay: i * 0.3 }}
+                  >
+                    {step.status === 'success' && (
+                      <CheckCircle2 className="w-5 h-5 text-emerald flex-shrink-0" />
+                    )}
+                    {step.status === 'processing' && (
+                      <Loader2 className="w-5 h-5 text-swiggy animate-spin flex-shrink-0" />
+                    )}
+                    {step.status === 'waiting' && (
+                      <div className="w-5 h-5 rounded-full border border-white/[0.1] flex-shrink-0" />
+                    )}
+                    <span className={`text-sm font-medium ${
+                      step.status === 'success' ? 'text-emerald' :
+                      step.status === 'processing' ? 'text-swiggy' :
+                      'text-ink-tertiary'
+                    }`}>
+                      {step.label}
+                    </span>
+                    {step.status === 'success' && (
+                      <span className="text-[10px] font-mono text-emerald/60 ml-auto">
+                        [SUCCESS]
+                      </span>
+                    )}
+                    {step.status === 'processing' && (
+                      <span className="text-[10px] font-mono text-swiggy/60 ml-auto animate-pulse">
+                        [PROCESSING]
+                      </span>
+                    )}
+                  </motion.div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Fixed Footer (Actions & Warning) */}
+          {!isApproving && (
+            <>
               {/* Warning */}
-              <p className="text-[11px] text-ink-tertiary text-center mb-6 leading-relaxed">
+              <p className="text-[11px] text-ink-tertiary text-center mb-4 leading-relaxed flex-shrink-0">
                 This will place a <strong className="text-ink-secondary">real order</strong> on Swiggy via MCP.
                 Payment via <strong className="text-ink-secondary">{paymentMethod || 'auto-selected method'}</strong>.
               </p>
 
               {/* Actions */}
-              <div className="flex gap-3">
+              <div className="flex gap-3 flex-shrink-0">
                 <button onClick={onDecline} className="btn-decline flex-1">
                   Decline
                 </button>
@@ -239,49 +290,6 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
                 </button>
               </div>
             </>
-          ) : (
-            /* Verification Steps */
-            <div className="space-y-4">
-              <p className="text-sm text-ink-secondary text-center mb-6">
-                Processing authorization...
-              </p>
-              {verificationSteps.map((step, i) => (
-                <motion.div
-                  key={i}
-                  className="flex items-center gap-3 py-2"
-                  initial={{ opacity: 0, x: -12 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ delay: i * 0.3 }}
-                >
-                  {step.status === 'success' && (
-                    <CheckCircle2 className="w-5 h-5 text-emerald flex-shrink-0" />
-                  )}
-                  {step.status === 'processing' && (
-                    <Loader2 className="w-5 h-5 text-swiggy animate-spin flex-shrink-0" />
-                  )}
-                  {step.status === 'waiting' && (
-                    <div className="w-5 h-5 rounded-full border border-white/[0.1] flex-shrink-0" />
-                  )}
-                  <span className={`text-sm font-medium ${
-                    step.status === 'success' ? 'text-emerald' :
-                    step.status === 'processing' ? 'text-swiggy' :
-                    'text-ink-tertiary'
-                  }`}>
-                    {step.label}
-                  </span>
-                  {step.status === 'success' && (
-                    <span className="text-[10px] font-mono text-emerald/60 ml-auto">
-                      [SUCCESS]
-                    </span>
-                  )}
-                  {step.status === 'processing' && (
-                    <span className="text-[10px] font-mono text-swiggy/60 ml-auto animate-pulse">
-                      [PROCESSING]
-                    </span>
-                  )}
-                </motion.div>
-              ))}
-            </div>
           )}
         </motion.div>
       </motion.div>
