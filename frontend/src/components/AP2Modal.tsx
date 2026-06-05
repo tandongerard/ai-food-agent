@@ -2,6 +2,15 @@ import React from 'react';
 import { Shield, CheckCircle2, Loader2, CreditCard, User, Store, Package } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
+interface FeastOrderAP2 {
+  restaurant: string;
+  items: Array<{ name: string; price: number; quantity: number }>;
+  eta: number;
+  subtotal: number;
+  delay: number;
+  paymentMethod?: string;
+}
+
 interface AP2ModalProps {
   isOpen: boolean;
   merchant: string;
@@ -12,6 +21,9 @@ interface AP2ModalProps {
   discount?: number;
   toPay?: number;
   paymentMethod?: string;
+  feastOrders?: FeastOrderAP2[];
+  grandTotal?: number;
+  alignedEta?: number;
   onApprove: () => void;
   onDecline: () => void;
   isApproving?: boolean;
@@ -28,6 +40,9 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
   discount,
   toPay,
   paymentMethod,
+  feastOrders,
+  grandTotal: feastGrandTotal,
+  alignedEta,
   onApprove,
   onDecline,
   isApproving = false,
@@ -37,6 +52,7 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
 
   const finalAmount = toPay !== undefined ? toPay : amount;
   const otherCharges = Math.max(0, finalAmount - amount + (discount || 0));
+  const isFeast = feastOrders && feastOrders.length > 1;
 
   return (
     <AnimatePresence>
@@ -112,47 +128,97 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
             <>
               {/* Transaction Details */}
               <div className="space-y-3 mb-6">
-                <DetailRow icon={Store} label="Merchant" value={merchant} />
-                <DetailRow icon={Package} label="Item" value={item} />
-                {coupon && (
-                  <DetailRow
-                    icon={() => (
-                      <div className="w-4 h-4 rounded bg-accent-swiggy/20 flex items-center justify-center">
-                        <span className="text-[10px] text-accent-swiggy font-bold">%</span>
-                      </div>
+                {isFeast ? (
+                  <>
+                    <DetailRow icon={Store} label="Feast" value={`${feastOrders!.length} Restaurants`} />
+                    <DetailRow icon={User} label="Agent" value="MealOS" />
+                    <DetailRow icon={CreditCard} label="Payment" value={feastOrders![0]?.paymentMethod || paymentMethod || 'Auto'} />
+                  </>
+                ) : (
+                  <>
+                    <DetailRow icon={Store} label="Merchant" value={merchant} />
+                    <DetailRow icon={Package} label="Item" value={item} />
+                    {coupon && (
+                      <DetailRow
+                        icon={() => (
+                          <div className="w-4 h-4 rounded bg-accent-swiggy/20 flex items-center justify-center">
+                            <span className="text-[10px] text-accent-swiggy font-bold">%</span>
+                          </div>
+                        )}
+                        label="Coupon Applied"
+                        value={coupon}
+                        valueClass="text-accent-swiggy font-medium"
+                      />
                     )}
-                    label="Coupon Applied"
-                    value={coupon}
-                    valueClass="text-accent-swiggy font-medium"
-                  />
+                    <DetailRow icon={User} label="Agent" value="MealOS" />
+                    <DetailRow icon={CreditCard} label="Payment" value={paymentMethod || 'Auto'} />
+                  </>
                 )}
-                <DetailRow icon={User} label="Agent" value="MealOS" />
-                <DetailRow icon={CreditCard} label="Payment" value={paymentMethod || 'Auto'} />
               </div>
 
-              {/* Amount */}
-              <div className="bg-void/60 rounded-xl p-4 mb-6 border border-white/[0.06]">
-                <div className="flex justify-between items-center mb-2">
-                  <span className="text-xs text-ink-tertiary">Total Amount</span>
-                  <span className="text-sm text-ink-secondary font-medium">₹{amount}</span>
+              {/* Feast Order Cards */}
+              {isFeast && (
+                <div className="space-y-3 mb-6">
+                  {feastOrders!.map((fo, i) => (
+                    <div key={i} className="bg-void/60 rounded-xl p-3 border border-white/[0.06]">
+                      <div className="flex justify-between items-center mb-2">
+                        <div className="flex items-center gap-2">
+                          <div className="w-6 h-6 rounded-md bg-accent-swiggy/15 flex items-center justify-center">
+                            <Store size={12} color="#FC8019" />
+                          </div>
+                          <span className="text-sm font-semibold text-ink-primary">{fo.restaurant}</span>
+                        </div>
+                        <span className="text-[10px] text-ink-tertiary">{fo.eta} min</span>
+                      </div>
+                      <div className="space-y-1">
+                        {fo.items.map((it, j) => (
+                          <div key={j} className="flex justify-between text-xs">
+                            <span className="text-ink-secondary">{it.quantity}× {it.name}</span>
+                            <span className="text-ink-primary font-mono">₹{(it.price * it.quantity).toFixed(0)}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="border-t border-white/[0.04] mt-2 pt-2 flex justify-between">
+                        <span className="text-xs text-ink-tertiary">Subtotal</span>
+                        <span className="text-sm font-bold text-accent-swiggy font-mono">₹{fo.subtotal.toFixed(0)}</span>
+                      </div>
+                      {fo.delay > 0 && (
+                        <div className="text-[10px] text-ink-tertiary mt-1">⏱ Placing {fo.delay} min after approval</div>
+                      )}
+                    </div>
+                  ))}
                 </div>
-                {discount && discount > 0 ? (
-                  <div className="flex justify-between items-center mb-2">
-                    <span className="text-xs text-ink-tertiary">Item Discount</span>
-                    <span className="text-sm text-accent-swiggy font-medium">-₹{discount}</span>
-                  </div>
-                ) : null}
-                {otherCharges > 0.01 ? (
-                  <div className="flex justify-between items-center mb-3">
-                    <span className="text-xs text-ink-tertiary">GST & Other Charges</span>
-                    <span className="text-sm text-ink-secondary font-medium">₹{otherCharges.toFixed(2)}</span>
-                  </div>
-                ) : null}
-                <div className="border-t border-white/[0.06] pt-3 flex flex-col items-center">
-                  <span className="text-xs text-ink-tertiary block mb-1">To Pay</span>
-                  <span className="text-4xl font-black gradient-text-swiggy">₹{finalAmount}</span>
+              )}
+
+              {/* Amount — Feast shows grand total, single shows normal */}
+              <div className="bg-void/60 rounded-xl p-4 mb-6 border border-white/[0.06]">
+                {!isFeast && (
+                  <>
+                    <div className="flex justify-between items-center mb-2">
+                      <span className="text-xs text-ink-tertiary">Total Amount</span>
+                      <span className="text-sm text-ink-secondary font-medium">₹{amount}</span>
+                    </div>
+                    {discount && discount > 0 ? (
+                      <div className="flex justify-between items-center mb-2">
+                        <span className="text-xs text-ink-tertiary">Item Discount</span>
+                        <span className="text-sm text-accent-swiggy font-medium">-₹{discount}</span>
+                      </div>
+                    ) : null}
+                    {otherCharges > 0.01 ? (
+                      <div className="flex justify-between items-center mb-3">
+                        <span className="text-xs text-ink-tertiary">GST & Other Charges</span>
+                        <span className="text-sm text-ink-secondary font-medium">₹{otherCharges.toFixed(2)}</span>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+                <div className={`${!isFeast ? 'border-t border-white/[0.06] pt-3' : ''} flex flex-col items-center`}>
+                  <span className="text-xs text-ink-tertiary block mb-1">{isFeast ? 'Grand Total' : 'To Pay'}</span>
+                  <span className="text-4xl font-black gradient-text-swiggy">₹{isFeast ? (feastGrandTotal || 0).toFixed(0) : finalAmount}</span>
                   <span className="text-xs text-ink-secondary block mt-2">
-                    Est. delivery: {deliveryTime} min
+                    {isFeast
+                      ? `All arriving in ~${alignedEta || 30} min`
+                      : `Est. delivery: ${deliveryTime} min`}
                   </span>
                 </div>
               </div>

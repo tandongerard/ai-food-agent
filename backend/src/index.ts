@@ -136,6 +136,30 @@ type AgentState =
   | 'completed'
   | 'error';
 
+interface FeastCapturedCart {
+  items: Array<{ name: string; price: number; quantity: number }>;
+  itemTotal: number;
+  deliveryFee: number;
+  taxes: number;
+  toPay: number;
+  paymentMethod: string;
+}
+
+interface FeastOrder {
+  restaurantQuery: string;
+  items: Array<{ name: string; quantity: number }>;
+  restaurant: Restaurant | null;
+  menuItems: Array<{ id: string; name: string; price: number; quantity: number; variants: any[] }>;
+  cartItems: any[];
+  capturedCart: FeastCapturedCart | null;
+  eta: number;
+  orderId: string | null;
+  status: 'pending' | 'searching' | 'cart_captured' | 'queued' | 'placing' | 'placed' | 'failed';
+  placementDelay: number;
+  appliedCoupon: string | null;
+  couponDiscount: number;
+}
+
 interface AgentSession {
   state: AgentState;
   intent: {
@@ -164,6 +188,12 @@ interface AgentSession {
   orderTotal: number | null;
   paymentMethod: string | null;
   error: string | null;
+  feast: {
+    enabled: boolean;
+    orders: FeastOrder[];
+    grandTotal: number;
+    alignedEta: number;
+  } | null;
 }
 
 function freshSession(): AgentSession {
@@ -185,6 +215,7 @@ function freshSession(): AgentSession {
     orderTotal: null,
     paymentMethod: null,
     error: null,
+    feast: null,
   };
 }
 
@@ -411,6 +442,553 @@ function parseIntent(message: string): AgentSession['intent'] {
     quantity,
     items: parsedItems.length > 0 ? parsedItems : undefined,
   };
+}
+
+// ─── Feast Intent Parser ──────────────────────────────────────────────────────
+
+function parseFeastIntent(message: string): FeastOrder[] | null {
+  // Detect multi-restaurant patterns: "X from RestA and Y from RestB"
+  // Must have at least 2 "from <restaurant>" patterns
+  
+  // Remove address suffix like "to Bangalore Home" before parsing
+  const cleanMsg = message.replace(/\s+to\s+(?:my\s+)?(?:\w+\s+)*(?:home|house|office|work|address)\b.*$/i, '').trim();
+  
+  // Match segments: "<items> from <restaurant>"
+  // Strategy: split by " and " or "," but only when followed by another "from" pattern
+  const segments: Array<{ itemsText: string; restaurantText: string }> = [];
+  
+  // Use a greedy approach: find all "from <restaurant>" boundaries
+  const fromPattern = /\s+from\s+/gi;
+  const fromMatches: Array<{ index: number; length: number }> = [];
+  let m;
+  while ((m = fromPattern.exec(cleanMsg)) !== null) {
+    fromMatches.push({ index: m.index, length: m[0].length });
+  }
+  
+  if (fromMatches.length < 2) return null; // Not a feast — need 2+ restaurants
+  
+  // Split the message at each "from" boundary
+  // For "2 pizza from Dominos and DBC from Corner House":
+  //   segment 0: items="2 pizza", restaurant="Dominos"
+  //   segment 1: items="DBC", restaurant="Corner House"
+  for (let i = 0; i < fromMatches.length; i++) {
+    const fromStart = fromMatches[i].index;
+    const afterFrom = fromStart + fromMatches[i].length;
+    
+    // Items text: from start of message (or after previous restaurant) to this "from"
+    let itemsStart = 0;
+    if (i > 0) {
+      // Find separator (and/,) between previous restaurant and this item
+      const prevRestEnd = fromMatches[i - 1].index + fromMatches[i - 1].length;
+      const betweenText = cleanMsg.substring(prevRestEnd, fromStart);
+      // The restaurant name of the previous segment ends at a separator
+      const sepMatch = betweenText.match(/^(.+?)(?:\s*(?:,\s*(?:and\s+)?|\s+and\s+))(.+)$/i);
+      if (sepMatch) {
+        // Previous restaurant = sepMatch[1], current items = sepMatch[2]
+        if (segments.length > 0) {
+          segments[segments.length - 1].restaurantText = sepMatch[1].trim();
+        }
+        itemsStart = prevRestEnd + (betweenText.indexOf(sepMatch[2]));
+      } else {
+        // No clear separator — everything between prev "from" and this "from" 
+        // is the prev restaurant. Items for this segment start here.
+        if (segments.length > 0) {
+          segments[segments.length - 1].restaurantText = betweenText.trim();
+        }
+        itemsStart = fromStart; // Will produce empty items
+      }
+    }
+    
+    const itemsText = i === 0 
+      ? cleanMsg.substring(0, fromStart).replace(/^(?:order|get|want|bring|grab|i\s+want)\s+/i, '').trim()
+      : cleanMsg.substring(itemsStart, fromStart).replace(/^(?:order|get|want|bring|grab|and|,)\s*/i, '').trim();
+    
+    // Restaurant text: from after "from" to the next separator or end
+    let restaurantText = '';
+    if (i < fromMatches.length - 1) {
+      // Will be filled by next iteration
+      restaurantText = ''; // placeholder
+    } else {
+      // Last segment — restaurant goes to end of string
+      restaurantText = cleanMsg.substring(afterFrom).trim();
+    }
+    
+    segments.push({ itemsText, restaurantText });
+  }
+  
+  // Fill in the last restaurant (everything after the last "from")
+  const lastFrom = fromMatches[fromMatches.length - 1];
+  segments[segments.length - 1].restaurantText = cleanMsg.substring(lastFrom.index + lastFrom.length).trim();
+  
+  // Validate: need at least 2 segments with non-empty restaurant names
+  const validSegments = segments.filter(s => s.restaurantText && s.itemsText);
+  if (validSegments.length < 2) return null;
+  
+  // Build FeastOrder stubs
+  const feastOrders: FeastOrder[] = validSegments.map(seg => {
+    // Parse items from the items text (reuse logic from parseIntent)
+    const chunks = seg.itemsText.split(/\s+and\s+|,/).map(s => s.trim()).filter(s => s.length > 0);
+    const items: Array<{ name: string; quantity: number }> = [];
+    
+    for (const chunk of chunks) {
+      let name = chunk;
+      let qty = 1;
+      const qtyMatch = name.match(/^(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(.+)$/i);
+      if (qtyMatch) {
+        const qStr = qtyMatch[1].toLowerCase();
+        const numMap: Record<string, number> = {
+          'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+          'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10
+        };
+        qty = numMap[qStr] || parseInt(qStr, 10);
+        name = qtyMatch[2].trim();
+      }
+      name = name.replace(/[''\".,!?]+$/g, '');
+      if (name.endsWith('s') && !name.endsWith('ss')) {
+        name = name.replace(/s$/i, '');
+      }
+      name = name.replace(/[''\".,!?]+$/g, '');
+      if (name) items.push({ name, quantity: qty });
+    }
+    
+    return {
+      restaurantQuery: seg.restaurantText.replace(/\s*(?:restaurant|hotel|cafe|shop)s?\s*$/i, '').trim(),
+      items,
+      restaurant: null,
+      menuItems: [],
+      cartItems: [],
+      capturedCart: null,
+      eta: 0,
+      orderId: null,
+      status: 'pending' as const,
+      placementDelay: 0,
+      appliedCoupon: null,
+      couponDiscount: 0,
+    };
+  });
+  
+  return feastOrders;
+}
+
+// ─── Feast Pipeline: Multi-restaurant orchestration ───────────────────────────
+
+async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
+  activeSession = freshSession();
+  activeSession.feast = {
+    enabled: true,
+    orders: feastOrders,
+    grandTotal: 0,
+    alignedEta: 0,
+  };
+  
+  emitStateChange('analyzing');
+  emitLog('info', 'agent', `🍽️ FEAST MODE — Ordering from ${feastOrders.length} restaurants`);
+  emitDomainEvent('feast_started', {
+    orderCount: feastOrders.length,
+    restaurants: feastOrders.map(o => o.restaurantQuery),
+  });
+
+  // Parse basic intent for address/budget
+  const intent = parseIntent(message)!;
+  activeSession.intent = intent;
+
+  try {
+    // ── Step 1: Resolve Address (shared) ──
+    emitStateChange('resolving_address');
+    emitLog('info', 'mcp', 'Fetching delivery addresses...');
+    const addresses = await mcpClient.getAddresses();
+    if (addresses.length === 0) throw new Error('No delivery addresses found.');
+
+    // Address matching (same logic as single pipeline)
+    let address: any = null;
+    const messageLower = message.toLowerCase();
+    const candidates: Array<{ addr: any; label: string; length: number; type: string }> = [];
+    for (const addr of addresses) {
+      if (addr.annotation) candidates.push({ addr, label: addr.annotation.trim().toLowerCase(), length: addr.annotation.trim().length, type: 'annotation' });
+      const contactName = addr.address?.split(',')[0]?.trim();
+      if (contactName && contactName.length > 2) candidates.push({ addr, label: contactName.toLowerCase(), length: contactName.length, type: 'contact' });
+    }
+    candidates.sort((a, b) => b.length - a.length);
+    for (const candidate of candidates) {
+      const escaped = candidate.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escaped}\\b`, 'i').test(messageLower)) { address = candidate.addr; break; }
+    }
+    if (!address) {
+      const keywords = ['work', 'office', 'home', 'other'];
+      for (const kw of keywords) {
+        if (new RegExp(`\\b${kw}\\b`, 'i').test(message)) {
+          const found = addresses.find((a: any) => new RegExp(`\\b${kw}\\b`, 'i').test(a.annotation || ''));
+          if (found) { address = found; break; }
+        }
+      }
+    }
+    if (!address) address = addresses.find((a: any) => /home/i.test(a.annotation || '')) || addresses[0];
+
+    activeSession.addressId = address.id;
+    activeSession.addressLabel = address.annotation ? `${address.annotation} (${address.address})` : address.address;
+    emitLog('info', 'mcp', `Using address: ${activeSession.addressLabel}`);
+    emitDomainEvent('address_resolved', { id: address.id, label: activeSession.addressLabel });
+
+    // ── Step 2: Process each restaurant sequentially ──
+    for (let i = 0; i < feastOrders.length; i++) {
+      const fOrder = feastOrders[i];
+      fOrder.status = 'searching';
+      const orderLabel = `[${i + 1}/${feastOrders.length}] ${fOrder.restaurantQuery}`;
+
+      emitStateChange('searching_restaurants');
+      emitLog('info', 'mcp', `${orderLabel}: Searching...`);
+
+      // 2a. Search restaurant
+      const allRestaurants = await mcpClient.searchRestaurants(address.id, fOrder.restaurantQuery);
+      const openRestaurants = allRestaurants.filter((r: any) => r.isOpen !== false);
+      if (openRestaurants.length === 0) throw new Error(`${orderLabel}: No open restaurants found for "${fOrder.restaurantQuery}".`);
+
+      const targetName = fOrder.restaurantQuery.toLowerCase();
+      let selectedRestaurant = openRestaurants.find((r: any) => r.name.toLowerCase().includes(targetName));
+      if (!selectedRestaurant) {
+        const searchWords = targetName.replace(/\b(biryani|biriyani|foods|restaurant|hotel|the)\b/g, '').trim().split(/\s+/).filter((w: string) => w.length > 2);
+        if (searchWords.length > 0) {
+          const uniqueWords = searchWords.filter((w: string) => w.length > 4);
+          if (uniqueWords.length > 0) selectedRestaurant = openRestaurants.find((r: any) => uniqueWords.some((w: string) => r.name.toLowerCase().includes(w)));
+          if (!selectedRestaurant) selectedRestaurant = openRestaurants.find((r: any) => searchWords.every((w: string) => r.name.toLowerCase().includes(w)));
+        }
+      }
+      if (!selectedRestaurant) selectedRestaurant = openRestaurants[0];
+      
+      fOrder.restaurant = selectedRestaurant;
+      fOrder.eta = selectedRestaurant.deliveryTime || 30;
+      emitLog('info', 'agent', `${orderLabel}: Found ${selectedRestaurant.name} (⭐ ${selectedRestaurant.rating}, ${selectedRestaurant.deliveryTime} min)`);
+
+      // 2b. Fetch menu & match items
+      emitStateChange('fetching_menu');
+      emitLog('info', 'mcp', `${orderLabel}: Fetching menu...`);
+      const fullMenu = await mcpClient.getRestaurantMenu(selectedRestaurant.id, address.id);
+      const fullMenuStr = typeof fullMenu === 'string' ? fullMenu : JSON.stringify(fullMenu);
+
+      // Reuse parseMenuString from the existing pipeline
+      const parseMenuString = (menuStr: string, query: string) => {
+        const lines = menuStr.split('\n');
+        interface ParsedItem { lineIndex: number; name: string; price: number; id: string; hasVariants: boolean; score: number; }
+        const parsedItems: ParsedItem[] = [];
+        const normalizeSpellings = (s: string) => s.toLowerCase().replace(/[''\".,!?]/g, '').replace(/biriyani/g, 'biryani').replace(/\b(idlis?|idlys?)\b/g, 'idli');
+        const searchTerms = normalizeSpellings(query).split(/\s+/);
+        const isIdliQuery = searchTerms.some(t => t.includes('idli'));
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx];
+          const itemMatch = line.match(/^(.+?)\s*[—–]\s*₹([\d,.]+).*?\(ID:\s*([^)]+)\)/);
+          if (itemMatch) {
+            const rawName = itemMatch[1].replace(/^\s*(?:\d+\.\s*|-\s*|\*\s*|•\s*)/, '').trim();
+            const normalizedName = normalizeSpellings(rawName);
+            const nextLine = idx + 1 < lines.length ? lines[idx + 1] : '';
+            const hasVariants = /Variants?\s*\(/i.test(nextLine);
+            let score = searchTerms.filter(t => normalizedName.includes(t)).length;
+            if (/\[Regular\]|\[Small\]|\[Default\]|\[Single\]/i.test(rawName)) score += 2;
+            if (hasVariants) score -= 0.5;
+            if (isIdliQuery && /\bidlis?\b/i.test(rawName)) score += 0.1;
+            parsedItems.push({ lineIndex: idx, name: rawName, price: parseFloat(itemMatch[2].replace(',', '')), id: itemMatch[3].trim(), hasVariants, score });
+          }
+        }
+        parsedItems.sort((a, b) => b.score - a.score);
+        if (parsedItems.length > 0 && parsedItems[0].score > 0) {
+          const best = parsedItems[0];
+          let variants: Array<{ group_id: string; variation_id: string }> = [];
+          if (best.hasVariants) {
+            for (let vi = best.lineIndex + 1; vi < lines.length && vi <= best.lineIndex + 5; vi++) {
+              if (/^\d+\./.test(lines[vi])) break;
+              const variantMatch = lines[vi].match(/Variants?\s*\([^)]*\):\s*\[(.+)/i);
+              if (variantMatch) {
+                const firstVariant = variantMatch[1].match(/\(group:\s*(\d+),\s*var:\s*(\d+)\)/);
+                if (firstVariant) variants = [{ group_id: firstVariant[1], variation_id: firstVariant[2] }];
+                break;
+              }
+            }
+          }
+          return { id: best.id, name: best.name.replace(/\s*\[.*?\]\s*$/, '').trim(), price: best.price, variants, score: best.score };
+        }
+        return null;
+      };
+
+      for (const item of fOrder.items) {
+        emitLog('info', 'mcp', `${orderLabel}: Matching "${item.name}"...`);
+        const parsed = parseMenuString(fullMenuStr, item.name);
+        if (parsed) {
+          fOrder.menuItems.push({ id: parsed.id, name: parsed.name, price: parsed.price, quantity: item.quantity, variants: parsed.variants });
+          emitLog('info', 'mcp', `${orderLabel}: Found "${parsed.name}" (₹${parsed.price}) x${item.quantity}`);
+        } else {
+          throw new Error(`${orderLabel}: Could not find "${item.name}" on the menu.`);
+        }
+      }
+
+      // 2c. Capture cart data: flush → add items → getFoodCart → save locally
+      emitStateChange('building_cart');
+      emitLog('info', 'mcp', `${orderLabel}: Building cart...`);
+      try { await mcpClient.flushFoodCart(); } catch (_) {}
+
+      fOrder.cartItems = fOrder.menuItems.map(item => {
+        const cartItem: any = { menu_item_id: item.id, quantity: item.quantity };
+        if (item.variants.length > 0) cartItem.variants = item.variants;
+        return cartItem;
+      });
+
+      await mcpClient.updateFoodCart(selectedRestaurant.id, fOrder.cartItems, address.id, selectedRestaurant.name);
+
+      // Try coupons for this restaurant
+      try {
+        const couponsResult = await mcpClient.fetchFoodCoupons(selectedRestaurant.id, address.id);
+        const couponsStr = typeof couponsResult === 'string' ? couponsResult : (JSON.stringify(couponsResult) || '');
+        const couponMatch = couponsStr.match(/-\s*(\S+)\s*\[.*?APPLICABLE.*?\]/i);
+        if (couponMatch) {
+          const couponCode = couponMatch[1].trim();
+          try {
+            await mcpClient.applyFoodCoupon(couponCode, address.id);
+            fOrder.appliedCoupon = couponCode;
+            emitLog('info', 'agent', `${orderLabel}: Applied coupon ${couponCode}`);
+          } catch (_) {}
+        }
+      } catch (_) {}
+
+      // Get final cart with accurate totals
+      const cartResult = await mcpClient.getFoodCart(address.id, selectedRestaurant.name);
+      const cartStr = typeof cartResult === 'string' ? cartResult : JSON.stringify(cartResult);
+
+      // Parse cart totals
+      let toPay = fOrder.menuItems.reduce((s, i) => s + i.price * i.quantity, 0);
+      let itemTotal = toPay;
+      let deliveryFee = 0;
+      let taxes = 0;
+      let paymentMethod = 'Cash on Delivery';
+
+      const toPayMatch = cartStr.match(/(?:to pay|grand total|order total)[:\s]*₹?\s*([\d,.]+)/i);
+      if (toPayMatch) toPay = parseFloat(toPayMatch[1].replace(',', ''));
+
+      const itemTotalMatch = cartStr.match(/item total[:\s]*₹?\s*([\d,.]+)/i);
+      if (itemTotalMatch) itemTotal = parseFloat(itemTotalMatch[1].replace(',', ''));
+
+      const deliveryMatch = cartStr.match(/delivery[:\s]*(?:₹\s*([\d,.]+)|FREE)/i);
+      if (deliveryMatch) deliveryFee = deliveryMatch[1] ? parseFloat(deliveryMatch[1].replace(',', '')) : 0;
+
+      const taxMatch = cartStr.match(/tax(?:es)?\s*(?:&\s*charges?)?[:\s]*₹?\s*([\d,.]+)/i);
+      if (taxMatch) taxes = parseFloat(taxMatch[1].replace(',', ''));
+
+      const paymentMatch = cartStr.match(/payment\s*methods?\s*:\s*(.+?)(?:\n|$|Cart widget)/i);
+      if (paymentMatch) paymentMethod = paymentMatch[1].trim();
+
+      // Coupon discount
+      const discountMatch = cartStr.match(/discount[:\s]*-?₹?\s*([\d,.]+)/i);
+      if (discountMatch) fOrder.couponDiscount = parseFloat(discountMatch[1].replace(',', ''));
+
+      fOrder.capturedCart = {
+        items: fOrder.menuItems.map(mi => ({ name: mi.name, price: mi.price, quantity: mi.quantity })),
+        itemTotal,
+        deliveryFee,
+        taxes,
+        toPay,
+        paymentMethod,
+      };
+      fOrder.status = 'cart_captured';
+
+      emitLog('info', 'agent', `${orderLabel}: ✓ Cart captured — ₹${toPay} (${fOrder.menuItems.map(mi => `${mi.quantity}x ${mi.name}`).join(', ')})`);
+      emitDomainEvent('feast_restaurant_progress', {
+        index: i,
+        total: feastOrders.length,
+        restaurant: selectedRestaurant.name,
+        restaurantId: selectedRestaurant.id,
+        items: fOrder.capturedCart.items,
+        eta: fOrder.eta,
+        subtotal: toPay,
+        deliveryTime: selectedRestaurant.deliveryTime,
+      });
+    }
+
+    // ── Step 3: Calculate ETA alignment ──
+    const maxEta = Math.max(...feastOrders.map(o => o.eta));
+    activeSession.feast!.alignedEta = maxEta;
+    for (const fOrder of feastOrders) {
+      fOrder.placementDelay = Math.max(0, maxEta - fOrder.eta);
+      fOrder.status = 'queued';
+    }
+
+    // Grand total
+    const grandTotal = feastOrders.reduce((sum, o) => sum + (o.capturedCart?.toPay || 0), 0);
+    activeSession.feast!.grandTotal = grandTotal;
+
+    emitLog('info', 'agent', `🍽️ FEAST SUMMARY: ${feastOrders.length} restaurants, Grand Total ₹${grandTotal}, All arriving in ~${maxEta} min`);
+
+    // ── Step 4: Request combined AP2 ──
+    emitStateChange('requesting_ap2');
+    emitLog('info', 'ap2', 'Dispatching Feast Payment Authorization...');
+
+    emitDomainEvent('feast_ap2_required', {
+      orders: feastOrders.map((o, i) => ({
+        index: i,
+        restaurant: o.restaurant?.name || o.restaurantQuery,
+        restaurantId: o.restaurant?.id,
+        items: o.capturedCart?.items || [],
+        eta: o.eta,
+        subtotal: o.capturedCart?.toPay || 0,
+        itemTotal: o.capturedCart?.itemTotal || 0,
+        deliveryFee: o.capturedCart?.deliveryFee || 0,
+        taxes: o.capturedCart?.taxes || 0,
+        coupon: o.appliedCoupon,
+        couponDiscount: o.couponDiscount,
+        delay: o.placementDelay,
+        paymentMethod: o.capturedCart?.paymentMethod || 'Cash on Delivery',
+      })),
+      grandTotal,
+      alignedEta: maxEta,
+    });
+
+    // Pipeline pauses here — waiting for AP2
+
+  } catch (err: any) {
+    activeSession.state = 'error';
+    activeSession.error = err.message;
+    emitStateChange('error');
+    emitLog('error', 'agent', `Feast pipeline failed: ${err.message}`);
+    emitDomainEvent('pipeline_error', { error: err.message });
+  }
+}
+
+// ─── Feast: Post-AP2 Execution ────────────────────────────────────────────────
+
+async function executeFeastAfterAP2() {
+  const feast = activeSession.feast!;
+  const isRealOrder = getEnableRealOrder();
+  const addressId = activeSession.addressId!;
+
+  emitStateChange('placing_order');
+
+  if (!isRealOrder) {
+    // ── Cart-only mode: show combined cart summary ──
+    emitLog('info', 'agent', '🛒 FEAST CART-ONLY MODE — showing combined cart summary.');
+
+    // Restore the first restaurant's cart in Swiggy for convenience
+    const firstOrder = feast.orders[0];
+    if (firstOrder?.restaurant && firstOrder.cartItems.length > 0) {
+      try {
+        await mcpClient.flushFoodCart();
+        await mcpClient.updateFoodCart(firstOrder.restaurant.id, firstOrder.cartItems, addressId, firstOrder.restaurant.name);
+        emitLog('info', 'agent', `Restored ${firstOrder.restaurant.name}'s cart in Swiggy app.`);
+      } catch (_) {}
+    }
+
+    emitDomainEvent('feast_cart_ready', {
+      orders: feast.orders.map(o => ({
+        restaurant: o.restaurant?.name || o.restaurantQuery,
+        restaurantId: o.restaurant?.id || '',
+        deliveryTime: o.eta,
+        items: o.capturedCart?.items || [],
+        itemTotal: o.capturedCart?.itemTotal || 0,
+        deliveryFee: o.capturedCart?.deliveryFee || 0,
+        taxes: o.capturedCart?.taxes || 0,
+        toPay: o.capturedCart?.toPay || 0,
+        coupon: o.appliedCoupon,
+        couponDiscount: o.couponDiscount,
+      })),
+      grandTotal: feast.grandTotal,
+    });
+
+    emitStateChange('completed');
+    return;
+  }
+
+  // ── Real order mode: staggered autonomous placement ──
+  emitLog('info', 'agent', `🍽️ FEAST: Placing ${feast.orders.length} orders with ETA-aligned scheduling...`);
+
+  // Sort by placementDelay ascending (0 delay = place first = longest ETA restaurant)
+  const sortedOrders = [...feast.orders].sort((a, b) => a.placementDelay - b.placementDelay);
+
+  for (const fOrder of sortedOrders) {
+    const orderLabel = fOrder.restaurant?.name || fOrder.restaurantQuery;
+
+    // Wait if needed for ETA alignment
+    if (fOrder.placementDelay > 0) {
+      fOrder.status = 'queued';
+      emitLog('info', 'agent', `⏳ ${orderLabel}: Waiting ${fOrder.placementDelay} min for ETA alignment...`);
+      emitDomainEvent('feast_order_queued', {
+        restaurant: orderLabel,
+        delay: fOrder.placementDelay,
+      });
+      await new Promise(r => setTimeout(r, fOrder.placementDelay * 60 * 1000));
+    }
+
+    // Place this order
+    fOrder.status = 'placing';
+    emitLog('info', 'mcp', `🚀 ${orderLabel}: Placing order...`);
+    emitDomainEvent('feast_order_placing', { restaurant: orderLabel });
+
+    try {
+      await mcpClient.flushFoodCart();
+      await mcpClient.updateFoodCart(fOrder.restaurant!.id, fOrder.cartItems, addressId, fOrder.restaurant!.name);
+
+      // Re-apply coupon if one was found
+      if (fOrder.appliedCoupon) {
+        try { await mcpClient.applyFoodCoupon(fOrder.appliedCoupon, addressId); } catch (_) {}
+      }
+
+      const orderResult = await mcpClient.placeFoodOrder(addressId, fOrder.capturedCart?.paymentMethod);
+      const resultStr = typeof orderResult === 'string' ? orderResult : JSON.stringify(orderResult);
+
+      const orderIdMatch = resultStr.match(/order\s*(?:id|#|number)[:\s]*([A-Za-z0-9-]+)/i);
+      fOrder.orderId = orderIdMatch ? orderIdMatch[1] : `FEAST-${Date.now()}`;
+      fOrder.status = 'placed';
+
+      emitLog('info', 'agent', `✅ ${orderLabel}: Order placed! ID: ${fOrder.orderId}`);
+      emitDomainEvent('feast_order_placed', {
+        restaurant: orderLabel,
+        orderId: fOrder.orderId,
+        status: 'placed',
+      });
+
+      // Save to DB
+      try {
+        await db.run(
+          `INSERT INTO orders (order_id, restaurant, restaurant_id, item, amount, delivery_fee, taxes, total, delivery_time, coupon_code, coupon_discount, payment_method, status, eta, source, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          fOrder.orderId,
+          fOrder.restaurant?.name || '',
+          fOrder.restaurant?.id || '',
+          fOrder.menuItems.map(mi => `${mi.quantity}x ${mi.name}`).join(', '),
+          fOrder.capturedCart?.itemTotal || 0,
+          fOrder.capturedCart?.deliveryFee || 0,
+          fOrder.capturedCart?.taxes || 0,
+          fOrder.capturedCart?.toPay || 0,
+          fOrder.eta,
+          fOrder.appliedCoupon || null,
+          fOrder.couponDiscount || 0,
+          fOrder.capturedCart?.paymentMethod || 'COD',
+          'Placed',
+          fOrder.eta,
+          'mcp',
+          new Date().toISOString()
+        );
+      } catch (_) {}
+
+    } catch (err: any) {
+      fOrder.status = 'failed';
+      emitLog('error', 'agent', `❌ ${orderLabel}: Failed — ${err.message}`);
+      emitDomainEvent('feast_order_placed', {
+        restaurant: orderLabel,
+        orderId: null,
+        status: 'failed',
+        error: err.message,
+      });
+    }
+  }
+
+  // Feast complete
+  emitLog('info', 'agent', `🍽️ FEAST COMPLETE! ${feast.orders.filter(o => o.status === 'placed').length}/${feast.orders.length} orders placed.`);
+  emitDomainEvent('feast_complete', {
+    orders: feast.orders.map(o => ({
+      restaurant: o.restaurant?.name || o.restaurantQuery,
+      orderId: o.orderId,
+      status: o.status,
+      toPay: o.capturedCart?.toPay || 0,
+    })),
+    grandTotal: feast.grandTotal,
+  });
+
+  emitStateChange('completed');
 }
 
 // ─── Pipeline: MCP-based ordering flow ────────────────────────────────────────
@@ -1346,9 +1924,18 @@ app.post('/api/chat', async (req, res) => {
 
   // Choose pipeline based on mode
   if (mcpClient.useMCP && mcpClient.connected) {
-    runMCPPipeline(message).catch(err => {
-      console.error('[Pipeline] Unhandled error:', err);
-    });
+    // Check for Feast (multi-restaurant) intent first
+    const feastOrders = parseFeastIntent(message);
+    if (feastOrders && feastOrders.length >= 2) {
+      console.log(`[Feast] Detected ${feastOrders.length} restaurant order:`, feastOrders.map(o => `${o.items.map(i => `${i.quantity}x ${i.name}`).join(', ')} from ${o.restaurantQuery}`).join(' + '));
+      runFeastPipeline(message, feastOrders).catch(err => {
+        console.error('[Feast Pipeline] Unhandled error:', err);
+      });
+    } else {
+      runMCPPipeline(message).catch(err => {
+        console.error('[Pipeline] Unhandled error:', err);
+      });
+    }
   } else {
     runRESTFallbackPipeline(message).catch(err => {
       console.error('[Pipeline] Unhandled error:', err);
@@ -1368,9 +1955,16 @@ app.post('/api/ap2-authorize', async (req, res) => {
     res.json({ success: true, message: 'AP2 Authorization Granted.' });
     emitLog('info', 'ap2', 'Authorization GRANTED by user.');
 
-    executeOrderAfterAP2().catch(err => {
-      console.error('[AP2] Post-approval error:', err);
-    });
+    // Route to feast or single-order execution
+    if (activeSession.feast?.enabled) {
+      executeFeastAfterAP2().catch(err => {
+        console.error('[Feast AP2] Post-approval error:', err);
+      });
+    } else {
+      executeOrderAfterAP2().catch(err => {
+        console.error('[AP2] Post-approval error:', err);
+      });
+    }
   } else {
     res.json({ success: false, message: 'AP2 Authorization Declined.' });
     activeSession.state = 'idle';

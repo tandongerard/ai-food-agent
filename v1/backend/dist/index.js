@@ -1,0 +1,1624 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = __importDefault(require("express"));
+const cors_1 = __importDefault(require("cors"));
+const dotenv_1 = __importDefault(require("dotenv"));
+const sqlite3_1 = require("sqlite3");
+const sqlite_1 = require("sqlite");
+const path = __importStar(require("path"));
+const fs = __importStar(require("fs"));
+const mcpClient_1 = require("./mcpClient");
+const swiggyScraper_1 = require("./swiggyScraper");
+dotenv_1.default.config();
+const app = (0, express_1.default)();
+const PORT = process.env.PORT || 3001;
+app.use((0, cors_1.default)());
+app.use(express_1.default.json());
+// ─── Database ─────────────────────────────────────────────────────────────────
+let db;
+async function initDb() {
+    db = await (0, sqlite_1.open)({
+        filename: path.join(__dirname, '../db.sqlite'),
+        driver: sqlite3_1.Database,
+    });
+    await db.exec(`
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id TEXT,
+      restaurant TEXT,
+      restaurant_id TEXT,
+      item TEXT,
+      item_id TEXT,
+      amount REAL,
+      delivery_fee REAL DEFAULT 0,
+      taxes REAL DEFAULT 0,
+      total REAL,
+      delivery_time INTEGER,
+      coupon_code TEXT,
+      coupon_discount REAL DEFAULT 0,
+      payment_method TEXT DEFAULT 'COD',
+      status TEXT,
+      eta INTEGER,
+      source TEXT DEFAULT 'mcp',
+      timestamp TEXT
+    )
+  `);
+    // Migrate: add missing columns if upgrading from old schema
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN order_id TEXT`);
+    }
+    catch (_) { } // column already exists
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN restaurant_id TEXT`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN item_id TEXT`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN delivery_fee REAL DEFAULT 0`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN taxes REAL DEFAULT 0`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN total REAL`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN coupon_code TEXT`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN coupon_discount REAL DEFAULT 0`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN payment_method TEXT DEFAULT 'COD'`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN eta INTEGER`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN source TEXT DEFAULT 'mcp'`);
+    }
+    catch (_) { }
+    try {
+        await db.exec(`ALTER TABLE orders ADD COLUMN delivery_time INTEGER`);
+    }
+    catch (_) { }
+}
+// ─── MCP Client ───────────────────────────────────────────────────────────────
+const USE_MCP = process.env.USE_MCP !== 'false'; // default: true
+function getEnableRealOrder() {
+    try {
+        const envPath = path.resolve(process.cwd(), '.env');
+        if (fs.existsSync(envPath)) {
+            const envConfig = dotenv_1.default.parse(fs.readFileSync(envPath));
+            if (envConfig.ENABLE_REAL_ORDER !== undefined) {
+                return envConfig.ENABLE_REAL_ORDER === 'true';
+            }
+        }
+    }
+    catch (err) {
+        // fallback
+    }
+    return process.env.ENABLE_REAL_ORDER === 'true';
+}
+const mcpClient = new mcpClient_1.SwiggyMCPClient(USE_MCP);
+// REST fallback scraper (used when MCP is off)
+let restScraper = null;
+function freshSession() {
+    return {
+        state: 'idle',
+        intent: null,
+        addressId: null,
+        addressLabel: null,
+        restaurants: [],
+        selectedRestaurant: null,
+        menuCategories: [],
+        selectedItem: null,
+        cart: null,
+        coupons: [],
+        appliedCoupon: null,
+        couponDiscount: 0,
+        orderId: null,
+        orderEta: null,
+        orderTotal: null,
+        paymentMethod: null,
+        error: null,
+    };
+}
+let activeSession = freshSession();
+let sseClients = [];
+function broadcast(event) {
+    const data = JSON.stringify(event);
+    for (const client of sseClients) {
+        client.write(`data: ${data}\n\n`);
+    }
+}
+function emitStateChange(state) {
+    activeSession.state = state;
+    broadcast({ type: 'state_change', state });
+}
+function emitToolCall(tool, status, extra = {}) {
+    broadcast({ type: status === 'calling' ? 'tool_call' : 'tool_result', tool, status, ...extra });
+}
+function emitLog(level, source, message) {
+    broadcast({ type: 'log', level, source, message, timestamp: new Date().toISOString() });
+}
+function emitDomainEvent(type, data) {
+    broadcast({ type, data });
+}
+// Wire MCP client tool call logging into SSE
+mcpClient.setToolCallLogger((log) => {
+    if (log.status === 'calling') {
+        emitToolCall(log.tool, 'calling', { params: log.params });
+    }
+    else if (log.status === 'success') {
+        emitToolCall(log.tool, 'success', { data: log.data, durationMs: log.durationMs });
+    }
+    else {
+        emitToolCall(log.tool, 'error', { error: log.error, durationMs: log.durationMs });
+    }
+});
+// Also emit a legacy session blob for backwards compatibility
+function emitLegacySession() {
+    broadcast({
+        type: 'session',
+        status: activeSession.state,
+        selectedMeal: activeSession.selectedItem
+            ? {
+                restaurant: activeSession.selectedRestaurant?.name || '',
+                item: activeSession.selectedItem.name,
+                price: (activeSession.selectedItem.price || activeSession.selectedItem.defaultPrice || 0),
+                deliveryTime: activeSession.selectedRestaurant?.deliveryTime || 0,
+                restaurantId: activeSession.selectedRestaurant?.id || '',
+            }
+            : null,
+        orderId: activeSession.orderId,
+        error: activeSession.error,
+    });
+}
+// ─── Intent Parser ────────────────────────────────────────────────────────────
+function parseIntent(message) {
+    const isVeg = /\b(veg(?:etarian)?|paneer|dal|saag)\b/i.test(message);
+    const isHealthy = /\b(health|fit|salad|low.?cal|diet|keto|protein)\b/i.test(message);
+    let budget = 1000; // ₹1000 cap for COD v1
+    const budgetMatch = message.match(/(?:under|below|within|max|budget|₹|rs\.?|inr)\s*(\d+)/i);
+    if (budgetMatch)
+        budget = Math.min(parseInt(budgetMatch[1], 10), 1000);
+    // Extract target delivery time (in minutes)
+    let targetDeliveryTimeMin;
+    const timeMatch = message.match(/\b(?:in|after)\s+(\d+)\s*(hour|hr|minute|min)s?\b/i);
+    if (timeMatch) {
+        const amount = parseInt(timeMatch[1], 10);
+        const unit = timeMatch[2].toLowerCase();
+        targetDeliveryTimeMin = unit.startsWith('hour') || unit.startsWith('hr') ? amount * 60 : amount;
+    }
+    let specificRestaurant;
+    let specificItem;
+    // Dynamic extraction based on standard sentence structures
+    // 1. Try explicit "order <item> from <restaurant>" pattern
+    const orderFromMatch = message.match(/(?:order|get|want|bring)\s+(.+?)\s+(?:from|at)\s+(.+?)(?:\s+to\s+|$)/i);
+    if (orderFromMatch) {
+        specificItem = orderFromMatch[1].trim();
+        specificRestaurant = orderFromMatch[2].trim();
+    }
+    else {
+        // 2. Try just "...from <restaurant>"
+        const fromMatch = message.match(/(?:from|at)\s+(.+?)(?:\s+to\s+|$)/i);
+        if (fromMatch) {
+            specificRestaurant = fromMatch[1].trim();
+        }
+        // 3. Try just "order <item>"
+        const orderMatch = message.match(/(?:order|get|want|bring)\s+(.+?)(?:\s+to\s+|$)/i);
+        if (orderMatch && !specificItem) {
+            // Don't capture the entire sentence if it's too long, just up to 3 words
+            const words = orderMatch[1].trim().split(/\s+/);
+            if (words.length <= 4) {
+                specificItem = orderMatch[1].trim();
+            }
+        }
+    }
+    let quantity;
+    // Fallback to specific hardcoded detection ONLY if dynamic extraction failed
+    if (!specificRestaurant) {
+        const restaurantPatterns = [
+            [/\bthird\s*wave(?:\s*coffee)?\b/i, 'Third Wave Coffee'],
+            [/\bstarbucks\b/i, 'Starbucks'],
+            [/\bmcdonalds?\b/i, 'McDonalds'],
+            [/\bdominos?\b/i, 'Dominos'],
+            [/\bkfc\b/i, 'KFC'],
+            [/\bsubway\b/i, 'Subway'],
+            [/\bbehrouz\b/i, 'Behrouz Biryani'],
+            [/\bbox8\b/i, 'Box8'],
+            [/\boven\s*story\b/i, 'Oven Story'],
+            [/\bparadise\b/i, 'Paradise Biryani'],
+            [/\bmeghana\b/i, 'Meghana Foods'],
+        ];
+        for (const [pattern, name] of restaurantPatterns) {
+            if (pattern.test(message)) {
+                specificRestaurant = name;
+                break;
+            }
+        }
+    }
+    if (!specificItem) {
+        // No hardcoded item patterns - rely on the cleaned search query below
+    }
+    // Clean up the message to be a good search query
+    let searchQuery = message
+        .replace(/\b(order|get|i want|please|from|me|a|an|the|some)\b/gi, '')
+        .replace(/\b(to my.*?address|to my.*?home|to my.*?house|to home|to bangalore.*?)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    // If specific item wasn't found, try to extract it from the cleaned query
+    if (!specificItem && searchQuery.length > 2) {
+        let itemExtract = searchQuery;
+        if (specificRestaurant) {
+            // Remove the restaurant name from the query to leave just the item
+            const safeRest = specificRestaurant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            itemExtract = itemExtract.replace(new RegExp(`\\b${safeRest}\\b`, 'gi'), '').trim();
+        }
+        if (itemExtract) {
+            specificItem = itemExtract;
+        }
+    }
+    let parsedItems = [];
+    // Extract quantity AFTER specific item is fully determined
+    if (specificItem) {
+        // Split specificItem by ' and ' or ','
+        const chunks = specificItem.split(/\s+and\s+|,/).map(s => s.trim()).filter(s => s.length > 0);
+        for (const chunk of chunks) {
+            let chunkName = chunk;
+            let chunkQuantity = 1;
+            const qtyMatch = chunkName.match(/^(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(.+)$/i);
+            if (qtyMatch) {
+                const qStr = qtyMatch[1].toLowerCase();
+                const numMap = {
+                    'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+                    'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10
+                };
+                chunkQuantity = numMap[qStr] || parseInt(qStr, 10);
+                chunkName = qtyMatch[2].trim();
+            }
+            // Strip trailing punctuation (quotes, apostrophes, periods, etc.)
+            chunkName = chunkName.replace(/[''".,!?]+$/g, '');
+            // De-pluralize simple cases like "idlis" -> "idli" to help fuzzy search
+            if (chunkName.endsWith('s') && !chunkName.endsWith('ss')) {
+                chunkName = chunkName.replace(/s$/i, '');
+            }
+            // Strip trailing punctuation again (in case de-pluralize exposed one, e.g. "idli's" -> "idli'" -> "idli")
+            chunkName = chunkName.replace(/[''".,!?]+$/g, '');
+            parsedItems.push({ name: chunkName, quantity: chunkQuantity });
+        }
+        // For legacy single item fields, use the first item
+        if (parsedItems.length > 0) {
+            specificItem = parsedItems[0].name;
+            quantity = parsedItems[0].quantity;
+        }
+    }
+    // CRITICAL FIX: If we have a specific restaurant, ONLY search for the restaurant name. 
+    // Do not include the item in the restaurant search, otherwise Swiggy's algorithm gets confused 
+    // and returns highly-rated competitors/ads for the item (e.g. Biryani) instead of the exact restaurant.
+    if (specificRestaurant) {
+        searchQuery = specificRestaurant;
+    }
+    else if (!searchQuery) {
+        searchQuery = specificItem || message;
+    }
+    return {
+        query: searchQuery,
+        vegetarianOnly: isVeg,
+        healthyOnly: isHealthy,
+        budget,
+        targetDeliveryTimeMin,
+        specificRestaurant,
+        specificItem,
+        quantity,
+        items: parsedItems.length > 0 ? parsedItems : undefined,
+    };
+}
+// ─── Pipeline: MCP-based ordering flow ────────────────────────────────────────
+async function runMCPPipeline(message) {
+    activeSession = freshSession();
+    emitStateChange('analyzing');
+    emitLog('info', 'agent', `Processing request: "${message}"`);
+    // 1. Parse Intent
+    const intent = parseIntent(message);
+    activeSession.intent = intent;
+    emitLog('info', 'agent', `Intent: ${intent.specificItem || 'any item'}${intent.specificRestaurant ? ` from ${intent.specificRestaurant}` : ''}, budget ₹${intent.budget}, ${intent.vegetarianOnly ? 'veg only' : 'any cuisine'}`);
+    emitDomainEvent('intent_parsed', intent);
+    try {
+        // 2. Resolve Address
+        emitStateChange('resolving_address');
+        emitLog('info', 'mcp', 'Fetching delivery addresses...');
+        const addresses = await mcpClient.getAddresses();
+        if (addresses.length === 0) {
+            throw new Error('No delivery addresses found on your Swiggy account. Please add an address first.');
+        }
+        // Pick the best matching address based on the prompt.
+        // Strategy: search the user's prompt for actual annotation labels and contact names
+        // from the fetched addresses. Try longest labels first so "Bangalore Home" is matched
+        // before "Home" — this prevents short labels from shadowing longer, more specific ones.
+        let address = null;
+        const messageLower = message.toLowerCase();
+        // Build candidates: each address contributes its annotation and contact name as matchable labels
+        const candidates = [];
+        for (const addr of addresses) {
+            if (addr.annotation) {
+                candidates.push({ addr, label: addr.annotation.trim().toLowerCase(), length: addr.annotation.trim().length, type: 'annotation' });
+            }
+            // Extract contact name (first part before comma in address text, e.g. "Vernon Hawes" from "Vernon Hawes, Villa 224-B...")
+            const contactName = addr.address?.split(',')[0]?.trim();
+            if (contactName && contactName.length > 2) {
+                candidates.push({ addr, label: contactName.toLowerCase(), length: contactName.length, type: 'contact' });
+            }
+        }
+        // Sort by label length descending — longest labels are checked first
+        candidates.sort((a, b) => b.length - a.length);
+        emitLog('info', 'mcp', `Address candidates (${candidates.length}): ${candidates.map(c => `"${c.label}" [${c.type}]`).join(', ')}`);
+        for (const candidate of candidates) {
+            // Check if this label appears in the prompt as a whole word/phrase
+            const escaped = candidate.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(`\\b${escaped}\\b`, 'i');
+            if (regex.test(messageLower)) {
+                address = candidate.addr;
+                emitLog('info', 'mcp', `Matched address by ${candidate.type} "${candidate.label}" found in prompt → ${address.annotation} (ID: ${address.id})`);
+                break;
+            }
+        }
+        // Fallback: if no annotation/contact name matched, try common keywords
+        if (!address) {
+            const keywords = ['work', 'office', 'home', 'other'];
+            for (const kw of keywords) {
+                const kwRegex = new RegExp(`\\b${kw}\\b`, 'i');
+                if (kwRegex.test(message)) {
+                    const found = addresses.find(a => new RegExp(`\\b${kw}\\b`, 'i').test(a.annotation || ''));
+                    if (found) {
+                        address = found;
+                        emitLog('info', 'mcp', `Matched address using keyword "${kw}" in prompt`);
+                        break;
+                    }
+                }
+            }
+        }
+        // Final fallback: Pick the first address or the first one with "home" in annotation
+        if (!address) {
+            address = addresses.find(a => /home/i.test(a.annotation || '')) || addresses[0];
+            emitLog('info', 'mcp', `No specific address matched in prompt. Defaulting to: ${address.annotation || address.address}`);
+        }
+        activeSession.addressId = address.id;
+        activeSession.addressLabel = address.annotation
+            ? `${address.annotation} (${address.address})`
+            : address.address;
+        emitLog('info', 'mcp', `Using address: ${activeSession.addressLabel}`);
+        emitDomainEvent('address_resolved', { id: address.id, label: activeSession.addressLabel });
+        // 3. Search Restaurants
+        emitStateChange('searching_restaurants');
+        emitLog('info', 'mcp', `Searching for "${intent.query}" restaurants...`);
+        const allRestaurants = await mcpClient.searchRestaurants(address.id, intent.query);
+        // Filter for OPEN restaurants only
+        const openRestaurants = allRestaurants.filter(r => r.isOpen !== false);
+        activeSession.restaurants = openRestaurants;
+        if (openRestaurants.length === 0) {
+            throw new Error(`No open restaurants found for "${intent.query}". Try a different search.`);
+        }
+        emitLog('info', 'mcp', `Found ${openRestaurants.length} open restaurant(s).`);
+        // Pick the best restaurant — prefer exact name match, then highest rating
+        let selectedRestaurant = openRestaurants[0];
+        if (intent.specificRestaurant) {
+            const targetName = intent.specificRestaurant.toLowerCase();
+            // Try exact substring match first
+            let exact = openRestaurants.find(r => r.name.toLowerCase().includes(targetName));
+            // Fallback to fuzzy match (ignoring generic words like 'biryani')
+            if (!exact) {
+                const searchWords = targetName
+                    .replace(/\b(biryani|biriyani|briyani|foods|restaurant|hotel|the)\b/g, '')
+                    .trim().split(/\s+/).filter(w => w.length > 2);
+                if (searchWords.length > 0) {
+                    let matches = [];
+                    // If we have long unique words (length > 4), match ANY of them
+                    const uniqueWords = searchWords.filter(w => w.length > 4);
+                    if (uniqueWords.length > 0) {
+                        matches = openRestaurants.filter(r => {
+                            const name = r.name.toLowerCase();
+                            return uniqueWords.some(w => name.includes(w));
+                        });
+                    }
+                    // Fallback to requiring every word if unique words didn't match
+                    if (matches.length === 0) {
+                        matches = openRestaurants.filter(r => {
+                            const name = r.name.toLowerCase();
+                            return searchWords.every(w => name.includes(w));
+                        });
+                    }
+                    if (matches.length === 1) {
+                        exact = matches[0];
+                    }
+                    else if (matches.length > 1) {
+                        emitStateChange('resolving_restaurant');
+                        emitLog('info', 'agent', `Found ${matches.length} matches for "${intent.specificRestaurant}". Waiting for user selection...`);
+                        emitDomainEvent('multiple_restaurants_found', { restaurants: matches });
+                        exact = await new Promise((resolve) => {
+                            restaurantResolve = (r) => resolve(r);
+                            setTimeout(() => {
+                                if (restaurantResolve) {
+                                    emitLog('warn', 'agent', 'Restaurant selection timed out. Picking highest rated match.');
+                                    restaurantResolve = null;
+                                    matches.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+                                    resolve(matches[0]);
+                                }
+                            }, 60000);
+                        });
+                        emitStateChange('searching_restaurants'); // Return to active state
+                    }
+                }
+            }
+            if (exact) {
+                selectedRestaurant = exact;
+            }
+            else {
+                const topNames = openRestaurants.slice(0, 3).map(r => r.name).join(', ');
+                throw new Error(`Could not find "${intent.specificRestaurant}" in the search results for your address. It might be closed or unserviceable right now. Swiggy suggested: ${topNames}.`);
+            }
+        }
+        else {
+            // No specific restaurant requested: sort purely by rating descending
+            openRestaurants.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+            // If there are restaurants with rating > 4.0, prefer those over ads with lower ratings
+            const topRated = openRestaurants.filter(r => (r.rating || 0) >= 4.0);
+            if (topRated.length > 0) {
+                selectedRestaurant = topRated[0];
+            }
+            else {
+                selectedRestaurant = openRestaurants[0];
+            }
+        }
+        activeSession.selectedRestaurant = selectedRestaurant;
+        emitLog('info', 'agent', `Selected: ${selectedRestaurant.name} (⭐ ${selectedRestaurant.rating}, ${selectedRestaurant.deliveryTime} min)`);
+        emitDomainEvent('restaurant_found', {
+            id: selectedRestaurant.id,
+            name: selectedRestaurant.name,
+            rating: selectedRestaurant.rating,
+            deliveryTime: selectedRestaurant.deliveryTime,
+            cuisines: selectedRestaurant.cuisines,
+            cloudinaryImageId: selectedRestaurant.cloudinaryImageId,
+        });
+        // 4. Search for the specific item(s) using full menu
+        emitStateChange('fetching_menu');
+        const itemsToSearch = intent.items && intent.items.length > 0
+            ? intent.items
+            : [{ name: intent.specificItem || intent.query, quantity: intent.quantity || 1 }];
+        const itemNames = itemsToSearch.map(i => i.name).join(', ');
+        emitLog('info', 'mcp', `Searching menu for "${itemNames}"${intent.specificRestaurant ? ` at ${selectedRestaurant.name}` : ''}...`);
+        // Fetch full menu once for all items
+        emitLog('info', 'mcp', `Fetching full menu for ${selectedRestaurant.name}...`);
+        const fullMenu = await mcpClient.getRestaurantMenu(selectedRestaurant.id, address.id);
+        const fullMenuStr = typeof fullMenu === 'string' ? fullMenu : JSON.stringify(fullMenu);
+        const parseMenuString = (menuStr, query) => {
+            const lines = menuStr.split('\n');
+            const parsedItems = [];
+            const normalizeSpellings = (s) => s.toLowerCase()
+                .replace(/[''".,!?]/g, '') // strip stray punctuation before matching
+                .replace(/biriyani/g, 'biryani')
+                .replace(/\b(idlis?|idlys?)\b/g, 'idli');
+            const searchTerms = normalizeSpellings(query).split(/\s+/);
+            const isIdliQuery = searchTerms.some(t => t.includes('idli'));
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                const itemMatch = line.match(/^(.+?)\s*[—–]\s*₹([\d,.]+).*?\(ID:\s*([^)]+)\)/);
+                if (itemMatch) {
+                    const rawName = itemMatch[1].replace(/^\s*(?:\d+\.\s*|-\s*|\*\s*|•\s*)/, '').trim();
+                    const normalizedName = normalizeSpellings(rawName);
+                    const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+                    const hasVariants = /Variants?\s*\(/i.test(nextLine);
+                    let score = searchTerms.filter(t => normalizedName.includes(t)).length;
+                    if (/\[Regular\]|\[Small\]|\[Default\]|\[Single\]/i.test(rawName))
+                        score += 2;
+                    if (hasVariants)
+                        score -= 0.5;
+                    // Prioritize 'idli' or 'idlis' over 'idly' if it's an idli-related query
+                    if (isIdliQuery && /\bidlis?\b/i.test(rawName)) {
+                        score += 0.1;
+                    }
+                    parsedItems.push({ lineIndex: i, name: rawName, price: parseFloat(itemMatch[2].replace(',', '')), id: itemMatch[3].trim(), hasVariants, score });
+                }
+            }
+            parsedItems.sort((a, b) => b.score - a.score);
+            if (parsedItems.length > 0 && parsedItems[0].score > 0) {
+                const best = parsedItems[0];
+                let variants = [];
+                if (best.hasVariants) {
+                    for (let i = best.lineIndex + 1; i < lines.length && i <= best.lineIndex + 5; i++) {
+                        const line = lines[i];
+                        if (/^\d+\./.test(line))
+                            break;
+                        const variantMatch = line.match(/Variants?\s*\([^)]*\):\s*\[(.+)/i);
+                        if (variantMatch) {
+                            const firstVariant = variantMatch[1].match(/\(group:\s*(\d+),\s*var:\s*(\d+)\)/);
+                            if (firstVariant)
+                                variants = [{ group_id: firstVariant[1], variation_id: firstVariant[2] }];
+                            break;
+                        }
+                    }
+                }
+                return {
+                    id: best.id,
+                    name: best.name.replace(/\s*\[.*?\]\s*$/, '').trim(),
+                    price: best.price,
+                    variants,
+                    score: best.score
+                };
+            }
+            return null;
+        };
+        const foundMenuItems = [];
+        for (const item of itemsToSearch) {
+            emitLog('info', 'mcp', `Matching "${item.name}"...`);
+            const parsed = parseMenuString(fullMenuStr, item.name);
+            if (parsed) {
+                foundMenuItems.push({
+                    id: parsed.id,
+                    name: parsed.name,
+                    price: parsed.price,
+                    quantity: item.quantity,
+                    variants: parsed.variants
+                });
+                emitLog('info', 'mcp', `Found: "${parsed.name}" (₹${parsed.price}) x${item.quantity}`);
+            }
+            else {
+                throw new Error(`Could not find "${item.name}" on the menu. Try a different item name.`);
+            }
+        }
+        if (foundMenuItems.length === 0) {
+            throw new Error(`Could not find any of the requested items on the menu.`);
+        }
+        const combinedName = foundMenuItems.map(i => `${i.quantity}x ${i.name}`).join(', ');
+        const combinedPrice = foundMenuItems.reduce((sum, i) => sum + (i.price * i.quantity), 0);
+        activeSession.selectedItem = {
+            id: foundMenuItems[0].id,
+            name: combinedName,
+            price: combinedPrice,
+            defaultPrice: combinedPrice,
+            isVeg: true,
+        };
+        emitLog('info', 'agent', `Selected: ${combinedName} — Total: ₹${combinedPrice}`);
+        emitDomainEvent('menu_loaded', {
+            restaurant: selectedRestaurant.name,
+            totalItems: foundMenuItems.length,
+            categories: ['Search Results'],
+        });
+        // 5. Build Cart
+        emitStateChange('building_cart');
+        emitLog('info', 'mcp', `Adding items to cart...`);
+        // Flush any existing cart first
+        try {
+            await mcpClient.flushFoodCart();
+        }
+        catch (_) {
+            // Cart might already be empty
+        }
+        // Build cart items array
+        const cartItemsPayload = foundMenuItems.map(item => {
+            const cartItem = { menu_item_id: item.id, quantity: item.quantity };
+            if (item.variants.length > 0)
+                cartItem.variants = item.variants;
+            return cartItem;
+        });
+        const cartResult = await mcpClient.updateFoodCart(selectedRestaurant.id, cartItemsPayload, address.id, selectedRestaurant.name);
+        // Validate cart is not empty
+        const cartStr = typeof cartResult === 'string' ? cartResult : (JSON.stringify(cartResult) || '');
+        emitLog('info', 'mcp', `Cart result: ${cartStr ? cartStr.substring(0, 300) : 'none'}`);
+        if (cartStr.toLowerCase().includes('cart is empty') || cartStr.toLowerCase().includes('cart updated.\\ncart is empty')) {
+            throw new Error(`Failed to add items to cart — items may require variant/addon selection. Try a different item.`);
+        }
+        emitDomainEvent('cart_updated', { raw: cartResult });
+        // 6. Apply Coupons
+        emitStateChange('applying_coupons');
+        emitLog('info', 'mcp', 'Fetching available coupons...');
+        try {
+            const couponsResult = await mcpClient.fetchFoodCoupons(selectedRestaurant.id, address.id);
+            console.log('[DEBUG] fetchFoodCoupons raw result:', typeof couponsResult === 'string' ? couponsResult.substring(0, 500) : JSON.stringify(couponsResult));
+            const couponsStr = typeof couponsResult === 'string' ? couponsResult : (JSON.stringify(couponsResult) || '');
+            emitLog('info', 'mcp', `Coupons: ${couponsStr.substring(0, 300)}`);
+            // Parse coupons from text
+            // Swiggy MCP format: "  - FLAT125 [✅ APPLICABLE] — Save ₹125 on this order! (code: uuid)"
+            // Also handles: "1. TRYNEW — Get ₹125 off | Min order ₹199"
+            const parsedCoupons = [];
+            let rawCouponsText = typeof couponsResult === 'string' ? couponsResult : '';
+            if (!rawCouponsText && typeof couponsResult === 'object') {
+                rawCouponsText = JSON.stringify(couponsResult).replace(/\\n/g, '\n');
+            }
+            console.log('[DEBUG] rawCouponsText:', rawCouponsText);
+            if (rawCouponsText) {
+                const lines = rawCouponsText.split('\n');
+                for (const line of lines) {
+                    // Format 1: "  - FLAT125 [✅ APPLICABLE] — Save ₹125 on this order! (code: uuid)"
+                    const mcpMatch = line.match(/[-•]\s*(\S+)\s*\[([^\]]*)\]\s*[—–-]\s*(.+)/);
+                    if (mcpMatch) {
+                        const code = mcpMatch[1].trim();
+                        const statusBadge = mcpMatch[2].trim();
+                        const rest = mcpMatch[3].trim();
+                        const isApplicable = statusBadge.includes('APPLICABLE') && !statusBadge.includes('NOT');
+                        const discountMatch = rest.match(/₹\s*([\d,.]+)/);
+                        const couponIdMatch = rest.match(/\(code:\s*([^)]+)\)/i);
+                        parsedCoupons.push({
+                            code,
+                            title: rest.replace(/\(code:\s*[^)]+\)/i, '').trim(),
+                            description: rest,
+                            discount: discountMatch ? `₹${discountMatch[1]} off` : '',
+                            minOrder: '',
+                            isApplicable,
+                            couponId: couponIdMatch ? couponIdMatch[1].trim() : undefined,
+                        });
+                        continue;
+                    }
+                    // Format 2: "1. TRYNEW — Get ₹125 off | Min order ₹199"
+                    const numberedMatch = line.match(/^\d+\.\s*(\S+)\s*[—–-]\s*(.+)/);
+                    if (numberedMatch) {
+                        const code = numberedMatch[1].trim();
+                        const rest = numberedMatch[2].trim();
+                        const discountMatch = rest.match(/₹\s*[\d,.]+\s*(?:off|OFF)|[\d]+%\s*(?:off|OFF)/i);
+                        const minMatch = rest.match(/[Mm]in(?:imum)?\s*(?:order)?\s*₹?\s*([\d,.]+)/);
+                        const notApplicable = line.toLowerCase().includes('not applicable') || line.toLowerCase().includes('not valid');
+                        parsedCoupons.push({
+                            code,
+                            title: rest.split('|')[0]?.trim() || rest,
+                            description: rest,
+                            discount: discountMatch ? discountMatch[0] : '',
+                            minOrder: minMatch ? `Min ₹${minMatch[1]}` : '',
+                            isApplicable: !notApplicable,
+                        });
+                    }
+                }
+            }
+            console.log('[DEBUG] parsedCoupons:', JSON.stringify(parsedCoupons));
+            if (parsedCoupons.length > 0) {
+                // Auto-apply the best applicable coupon
+                const bestCoupon = parsedCoupons.find(c => c.isApplicable);
+                if (bestCoupon) {
+                    emitLog('info', 'agent', `Auto-applying best coupon: ${bestCoupon.code} (${bestCoupon.discount || bestCoupon.title})`);
+                    try {
+                        const applyResult = await mcpClient.applyFoodCoupon(bestCoupon.code, address.id);
+                        const applyStr = typeof applyResult === 'string' ? applyResult : JSON.stringify(applyResult);
+                        console.log('[DEBUG] apply_food_coupon result:', applyStr);
+                        emitLog('info', 'mcp', `Coupon ${bestCoupon.code} applied: ${applyStr.substring(0, 200)}`);
+                        activeSession.appliedCoupon = bestCoupon.code;
+                        // Try to extract discount amount from result
+                        const savedMatch = applyStr.match(/Discount:\s*-?₹?([\d,.]+)/i) || applyStr.match(/sav(?:e|ing|ed)\s*₹?\s*([\d,.]+)/i) || applyStr.match(/₹\s*([\d,.]+)\s*(?:off|discount)/i);
+                        if (savedMatch) {
+                            activeSession.couponDiscount = parseFloat(savedMatch[1].replace(',', ''));
+                        }
+                    }
+                    catch (applyErr) {
+                        emitLog('warn', 'mcp', `Could not apply coupon ${bestCoupon.code}: ${applyErr.message}`);
+                    }
+                }
+                else {
+                    emitLog('info', 'agent', `Found ${parsedCoupons.length} coupons but none are applicable.`);
+                }
+            }
+            else {
+                emitLog('info', 'agent', 'No coupons found.');
+            }
+        }
+        catch (couponErr) {
+            emitLog('warn', 'mcp', `Could not fetch coupons: ${couponErr.message}`);
+        }
+        // 7. Verify Cart Total
+        emitLog('info', 'mcp', 'Verifying final cart...');
+        const finalCartResult = await mcpClient.getFoodCart(address.id, selectedRestaurant.name);
+        const finalCartStr = typeof finalCartResult === 'string' ? finalCartResult : JSON.stringify(finalCartResult);
+        console.log('[DEBUG] getFoodCart final result:', finalCartStr);
+        emitLog('info', 'agent', `Final cart: ${finalCartStr.substring(0, 300)}`);
+        // Try to extract total from the cart text
+        let cartTotal = combinedPrice;
+        let itemTotal = combinedPrice;
+        let hasItemTotal = false;
+        // Extract available payment methods from cart response
+        // MCP returns plain text like: "Payment methods: Cash on Delivery"
+        let paymentMethod = null;
+        // Try plain text format first
+        const plainTextMatch = finalCartStr.match(/payment\s*methods?\s*:\s*(.+?)(?:\n|$|Cart widget)/i);
+        if (plainTextMatch) {
+            const methodsText = plainTextMatch[1].trim();
+            const methods = methodsText.split(/,\s*/).map(m => m.trim()).filter(Boolean);
+            if (methods.length > 0) {
+                paymentMethod = methods[0];
+                emitLog('info', 'agent', `Available payment methods: ${methods.join(', ')}. Using: ${paymentMethod}`);
+            }
+        }
+        // Fallback: try JSON array format
+        if (!paymentMethod) {
+            const jsonMatch = finalCartStr.match(/availablePaymentMethods[":\s]*\[([^\]]+)\]/i);
+            if (jsonMatch) {
+                const methods = jsonMatch[1].match(/"([^"]+)"/g);
+                if (methods && methods.length > 0) {
+                    paymentMethod = methods[0].replace(/"/g, '');
+                    emitLog('info', 'agent', `Available payment methods: ${methods.map(m => m.replace(/"/g, '')).join(', ')}. Using: ${paymentMethod}`);
+                }
+            }
+        }
+        if (!paymentMethod) {
+            paymentMethod = 'Cash on Delivery'; // Swiggy MCP only supports COD anyway
+            emitLog('info', 'agent', 'Could not detect payment methods from cart. Defaulting to Cash on Delivery.');
+        }
+        activeSession.paymentMethod = paymentMethod;
+        if (finalCartStr) {
+            // First try to find "To Pay" or "Grand Total"
+            const toPayMatch = finalCartStr.match(/(?:to pay|grand total|order total|new total)[:\s]*₹?\s*([\d,.]+)/i);
+            if (toPayMatch) {
+                cartTotal = parseFloat(toPayMatch[1].replace(',', ''));
+            }
+            else {
+                // Fallback: look for "Total" that is NOT "Item Total"
+                const genericTotalMatch = finalCartStr.match(/(?<!item\s)total[:\s]*₹?\s*([\d,.]+)/i);
+                if (genericTotalMatch)
+                    cartTotal = parseFloat(genericTotalMatch[1].replace(',', ''));
+            }
+            const itemTotalMatch = finalCartStr.match(/item total[:\s]*₹?\s*([\d,.]+)/i);
+            if (itemTotalMatch) {
+                itemTotal = parseFloat(itemTotalMatch[1].replace(',', ''));
+                hasItemTotal = true;
+            }
+            else {
+                itemTotal = cartTotal + (activeSession.couponDiscount || 0); // fallback assumption
+            }
+        }
+        // 8. Request AP2 Authorization
+        emitStateChange('requesting_ap2');
+        emitLog('info', 'ap2', 'Dispatching Payment Authorization Request...');
+        const quantityForAp2 = activeSession.intent?.quantity || 1;
+        const discountAmount = activeSession.couponDiscount || 0;
+        // We want the AP2 modal to show:
+        // Amount (before discount)
+        // Discount
+        // To Pay (Final Total)
+        // If the cart doesn't give us itemTotal, we assume Amount = ToPay + Discount
+        const amountBeforeDiscount = hasItemTotal ? itemTotal : cartTotal + discountAmount;
+        emitDomainEvent('ap2_required', {
+            merchant: selectedRestaurant.name,
+            amount: amountBeforeDiscount,
+            item: activeSession.selectedItem?.name || 'Items',
+            restaurant: selectedRestaurant.name,
+            deliveryTime: selectedRestaurant.deliveryTime,
+            paymentMethod: activeSession.paymentMethod || 'Swiggy Money',
+            coupon: activeSession.appliedCoupon,
+            discount: discountAmount,
+            toPay: cartTotal,
+        });
+        emitLegacySession();
+        // Pipeline pauses here — waiting for /api/ap2-authorize
+    }
+    catch (err) {
+        activeSession.state = 'error';
+        activeSession.error = err.message;
+        emitStateChange('error');
+        emitLog('error', 'agent', `Pipeline failed: ${err.message}`);
+        emitDomainEvent('pipeline_error', { error: err.message });
+        emitLegacySession();
+    }
+}
+// ─── Pipeline: REST Fallback (SwiggyScraper) ──────────────────────────────────
+async function runRESTFallbackPipeline(message) {
+    activeSession = freshSession();
+    emitStateChange('analyzing');
+    emitLog('info', 'agent', `Processing request (REST fallback): "${message}"`);
+    const intent = parseIntent(message);
+    activeSession.intent = intent;
+    emitDomainEvent('intent_parsed', intent);
+    if (!process.env.SWIGGY_SESSION) {
+        activeSession.state = 'error';
+        activeSession.error = 'No SWIGGY_SESSION in .env — cannot use REST fallback.';
+        emitStateChange('error');
+        emitLog('error', 'rest', 'No Swiggy session cookie configured.');
+        return;
+    }
+    try {
+        // Init scraper
+        emitStateChange('resolving_address');
+        emitLog('info', 'rest', 'Initializing Swiggy REST API scraper...');
+        emitToolCall('swiggy_init', 'calling', {});
+        const initStart = Date.now();
+        restScraper = new swiggyScraper_1.SwiggyScraper();
+        await restScraper.init(process.env.SWIGGY_SESSION);
+        emitToolCall('swiggy_init', 'success', { durationMs: Date.now() - initStart });
+        emitLog('info', 'rest', 'Swiggy REST session initialized.');
+        emitDomainEvent('address_resolved', { label: 'From session cookie' });
+        // Search Restaurants
+        emitStateChange('searching_restaurants');
+        const searchKey = intent.specificRestaurant || intent.specificItem || intent.query;
+        emitLog('info', 'rest', `Searching for "${searchKey}"...`);
+        emitToolCall('search_restaurants', 'calling', { query: searchKey });
+        const searchStart = Date.now();
+        const liveRestaurants = await restScraper.searchRestaurants(searchKey);
+        emitToolCall('search_restaurants', 'success', {
+            durationMs: Date.now() - searchStart,
+            data: { count: liveRestaurants.length },
+        });
+        if (liveRestaurants.length === 0) {
+            throw new Error(`No restaurants found for "${searchKey}" on Swiggy.`);
+        }
+        emitLog('info', 'rest', `Found ${liveRestaurants.length} restaurant(s).`);
+        // Pick best
+        let bestRestaurant = liveRestaurants[0];
+        if (intent.specificRestaurant) {
+            const exact = liveRestaurants.find(r => r.restaurant.toLowerCase().includes(intent.specificRestaurant.toLowerCase()));
+            if (exact)
+                bestRestaurant = exact;
+        }
+        activeSession.selectedRestaurant = {
+            id: bestRestaurant.restaurantId,
+            name: bestRestaurant.restaurant,
+            rating: bestRestaurant.rating,
+            deliveryTime: bestRestaurant.deliveryTime,
+            costForTwo: 0,
+            cuisines: [],
+            isOpen: true,
+        };
+        emitDomainEvent('restaurant_found', {
+            id: bestRestaurant.restaurantId,
+            name: bestRestaurant.restaurant,
+            rating: bestRestaurant.rating,
+            deliveryTime: bestRestaurant.deliveryTime,
+        });
+        // Fetch Menu + Select Item
+        emitStateChange('fetching_menu');
+        const itemQuery = intent.specificItem || 'Recommended';
+        emitLog('info', 'rest', `Fetching menu for ${bestRestaurant.restaurant}...`);
+        emitToolCall('get_restaurant_menu', 'calling', { restaurantId: bestRestaurant.restaurantId });
+        const menuStart = Date.now();
+        const itemDetails = await restScraper.getMenuAndSelect(bestRestaurant.restaurantId, bestRestaurant.restaurant, itemQuery);
+        emitToolCall('get_restaurant_menu', 'success', {
+            durationMs: Date.now() - menuStart,
+            data: { item: itemDetails.itemName, price: itemDetails.price },
+        });
+        activeSession.selectedItem = {
+            id: itemDetails.itemId,
+            name: itemDetails.itemName,
+            price: itemDetails.price,
+            isVeg: itemDetails.healthy,
+        };
+        emitLog('info', 'rest', `Selected: ${itemDetails.itemName} at ₹${itemDetails.price}`);
+        emitDomainEvent('menu_loaded', {
+            restaurant: bestRestaurant.restaurant,
+            selectedItem: itemDetails.itemName,
+        });
+        // Build Cart (simulated for REST mode)
+        emitStateChange('building_cart');
+        emitLog('info', 'rest', 'Building cart...');
+        activeSession.cart = {
+            items: [{
+                    itemId: itemDetails.itemId,
+                    name: itemDetails.itemName,
+                    price: itemDetails.price,
+                    quantity: 1,
+                }],
+            subtotal: itemDetails.price,
+            deliveryFee: 0,
+            taxes: 0,
+            total: itemDetails.price,
+        };
+        emitDomainEvent('cart_updated', activeSession.cart);
+        // Check budget
+        if (itemDetails.price > intent.budget) {
+            throw new Error(`Item ₹${itemDetails.price} exceeds budget ₹${intent.budget}.`);
+        }
+        if (itemDetails.price > 1000) {
+            throw new Error(`Item ₹${itemDetails.price} exceeds ₹1000 COD limit.`);
+        }
+        // Skip coupons in REST fallback mode
+        emitStateChange('applying_coupons');
+        emitLog('info', 'rest', 'Coupon application not available in REST fallback mode.');
+        // Request AP2
+        emitStateChange('requesting_ap2');
+        emitLog('info', 'ap2', 'Dispatching Payment Authorization Request...');
+        emitDomainEvent('ap2_required', {
+            merchant: bestRestaurant.restaurant,
+            amount: itemDetails.price,
+            item: itemDetails.itemName,
+            restaurant: bestRestaurant.restaurant,
+            deliveryTime: bestRestaurant.deliveryTime,
+            paymentMethod: 'Swiggy Money',
+        });
+        emitLegacySession();
+    }
+    catch (err) {
+        activeSession.state = 'error';
+        activeSession.error = err.message;
+        emitStateChange('error');
+        emitLog('error', 'rest', `Pipeline failed: ${err.message}`);
+        emitDomainEvent('pipeline_error', { error: err.message });
+        emitLegacySession();
+        if (restScraper) {
+            await restScraper.close();
+            restScraper = null;
+        }
+    }
+}
+// ─── AP2 Post-Approval: Place Order ───────────────────────────────────────────
+async function executeOrderAfterAP2() {
+    const targetTime = activeSession.intent?.targetDeliveryTimeMin;
+    const eta = activeSession.selectedRestaurant?.deliveryTime || 30;
+    // Only schedule a wait if real orders are enabled — in cart-only mode,
+    // items are already in the Swiggy cart from the pipeline, so waiting is pointless.
+    const isRealOrder = getEnableRealOrder();
+    if (isRealOrder && targetTime && targetTime > eta) {
+        const waitTimeMin = targetTime - eta;
+        const waitTimeMs = waitTimeMin * 60 * 1000;
+        emitStateChange('scheduling_order');
+        emitLog('info', 'agent', `Order scheduled. Waiting ${waitTimeMin} min to place order (Target delivery in ${targetTime} min, Restaurant ETA is ${eta} min).`);
+        emitDomainEvent('order_scheduled', { waitTimeMs, targetTime, eta, waitTimeMin });
+        await new Promise(resolve => setTimeout(resolve, waitTimeMs));
+    }
+    else if (!isRealOrder && targetTime && targetTime > eta) {
+        emitLog('info', 'agent', `⏰ Scheduling not available in cart-only mode. Items are already in your Swiggy cart — open the app to checkout when you're ready.`);
+    }
+    emitStateChange('placing_order');
+    emitLog('info', 'agent', 'Placing order...');
+    try {
+        if (mcpClient.useMCP && mcpClient.connected) {
+            const addressId = activeSession.addressId;
+            if (!addressId)
+                throw new Error('No address ID in session — cannot place order.');
+            if (!isRealOrder) {
+                // ── Cart-only mode: items are in the Swiggy cart, but we don't place the order ──
+                emitLog('info', 'agent', '🛒 CART-ONLY MODE — items added to your Swiggy cart. Open the Swiggy app to complete checkout.');
+                emitLog('info', 'agent', 'Set ENABLE_REAL_ORDER=true in .env to place real orders.');
+                const orderEta = activeSession.selectedRestaurant?.deliveryTime || 30;
+                const itemTotal = activeSession.selectedItem?.price || activeSession.selectedItem?.defaultPrice || 0;
+                const discountAmount = activeSession.couponDiscount || 0;
+                const deliveryFee = activeSession.cart?.deliveryFee || 0;
+                const taxes = activeSession.cart?.taxes || 0;
+                const toPay = activeSession.cart?.total || (itemTotal - discountAmount + deliveryFee + taxes);
+                activeSession.orderEta = orderEta;
+                activeSession.orderTotal = toPay;
+                emitDomainEvent('cart_ready', {
+                    restaurant: activeSession.selectedRestaurant?.name || '',
+                    restaurantId: activeSession.selectedRestaurant?.id || '',
+                    deliveryTime: orderEta,
+                    items: (activeSession.cart?.items || []).length > 0
+                        ? activeSession.cart.items.map(i => ({ name: i.name, price: i.price, quantity: i.quantity }))
+                        : [{ name: activeSession.selectedItem?.name || 'Items', price: itemTotal, quantity: activeSession.intent?.quantity || 1 }],
+                    itemTotal,
+                    coupon: activeSession.appliedCoupon || null,
+                    couponDiscount: discountAmount,
+                    deliveryFee,
+                    taxes,
+                    toPay,
+                });
+                emitStateChange('completed');
+            }
+            else {
+                // ── Real order mode ──
+                emitLog('info', 'mcp', 'Placing REAL order via MCP...');
+                const orderResult = await mcpClient.placeFoodOrder(addressId, activeSession.paymentMethod || 'Swiggy Money');
+                // Check if the order actually failed
+                if (typeof orderResult === 'string') {
+                    emitLog('info', 'mcp', `Order result: ${orderResult.substring(0, 500)}`);
+                    const lowerResult = orderResult.toLowerCase();
+                    if (lowerResult.includes('failed') || lowerResult.includes('error') || lowerResult.includes('could not')) {
+                        throw new Error(`Swiggy order failed: ${orderResult.substring(0, 300)}`);
+                    }
+                }
+                // Parse order details from the response
+                let orderId = `MCP-${Date.now()}`;
+                let orderEta = activeSession.selectedRestaurant?.deliveryTime || 30;
+                let orderTotal = activeSession.selectedItem?.price || 0;
+                if (typeof orderResult === 'string') {
+                    const idMatch = orderResult.match(/order\s*(?:id|ID|#)[:\s]*([A-Za-z0-9-]+)/i);
+                    if (idMatch)
+                        orderId = idMatch[1];
+                    const etaMatch = orderResult.match(/(\d+)\s*min/i);
+                    if (etaMatch)
+                        orderEta = parseInt(etaMatch[1]);
+                    const totalMatch = orderResult.match(/(?:total|amount)[:\s]*₹?\s*([\d,.]+)/i);
+                    if (totalMatch)
+                        orderTotal = parseFloat(totalMatch[1].replace(',', ''));
+                }
+                else if (orderResult?.orderId) {
+                    orderId = orderResult.orderId;
+                    orderEta = orderResult.eta || orderEta;
+                    orderTotal = orderResult.total || orderTotal;
+                }
+                activeSession.orderId = orderId;
+                activeSession.orderEta = orderEta;
+                activeSession.orderTotal = orderTotal;
+                emitLog('info', 'mcp', `Order placed! ID: ${orderId}, ETA: ${orderEta} min`);
+                emitDomainEvent('order_placed', {
+                    orderId,
+                    eta: orderEta,
+                    total: orderTotal,
+                });
+                // Track order
+                emitStateChange('tracking');
+                emitLog('info', 'mcp', 'Fetching tracking info...');
+                try {
+                    const tracking = await mcpClient.trackFoodOrder(orderId);
+                    if (typeof tracking === 'string') {
+                        emitLog('info', 'mcp', `Tracking: ${tracking.substring(0, 300)}`);
+                    }
+                    else {
+                        emitDomainEvent('order_tracking', tracking);
+                    }
+                }
+                catch (trackErr) {
+                    emitLog('warn', 'mcp', `Tracking not yet available: ${trackErr.message}`);
+                }
+            }
+        }
+        else {
+            // REST fallback: Swiggy checkout is not fully automated
+            emitLog('info', 'rest', 'Simulating order placement (REST mode — real checkout requires payment gateway)...');
+            activeSession.orderId = `SWG-${Date.now()}`;
+            activeSession.orderEta = activeSession.selectedRestaurant?.deliveryTime || 30;
+            activeSession.orderTotal = activeSession.cart?.total || activeSession.selectedItem?.price || 0;
+            emitDomainEvent('order_placed', {
+                orderId: activeSession.orderId,
+                eta: activeSession.orderEta,
+                total: activeSession.orderTotal,
+            });
+            emitStateChange('tracking');
+            emitLog('info', 'rest', 'Order placed in demo mode. Complete checkout on Swiggy app.');
+        }
+        // Save to SQLite
+        if (activeSession.selectedItem && activeSession.selectedRestaurant) {
+            await db.run(`INSERT INTO orders (order_id, restaurant, restaurant_id, item, item_id, amount, delivery_fee, taxes, total, delivery_time, coupon_code, coupon_discount, payment_method, status, eta, source, timestamp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+                activeSession.orderId,
+                activeSession.selectedRestaurant.name,
+                activeSession.selectedRestaurant.id,
+                activeSession.selectedItem.name,
+                activeSession.selectedItem.id,
+                activeSession.selectedItem.price || activeSession.selectedItem.defaultPrice || 0,
+                activeSession.cart?.deliveryFee || 0,
+                activeSession.cart?.taxes || 0,
+                activeSession.orderTotal,
+                activeSession.selectedRestaurant.deliveryTime,
+                activeSession.appliedCoupon,
+                activeSession.couponDiscount,
+                activeSession.paymentMethod || 'Swiggy Money',
+                'Placed',
+                activeSession.orderEta,
+                mcpClient.useMCP ? 'mcp' : 'rest',
+                new Date().toISOString(),
+            ]);
+            emitLog('info', 'agent', 'Order saved to local database.');
+        }
+        emitStateChange('completed');
+        emitLog('info', 'agent', `Order complete! Track on your Swiggy app. ETA: ${activeSession.orderEta} min.`);
+        emitLegacySession();
+    }
+    catch (err) {
+        activeSession.state = 'error';
+        activeSession.error = err.message;
+        emitStateChange('error');
+        emitLog('error', 'agent', `Order placement failed: ${err.message}`);
+        emitDomainEvent('pipeline_error', { error: err.message });
+        emitLegacySession();
+    }
+    finally {
+        if (restScraper) {
+            await restScraper.close();
+            restScraper = null;
+        }
+    }
+}
+// ─── Routes ───────────────────────────────────────────────────────────────────
+// SSE Stream
+app.get('/api/agent-stream', (req, res) => {
+    res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+    });
+    sseClients.push(res);
+    // Send current state immediately
+    emitLegacySession();
+    req.on('close', () => {
+        sseClients = sseClients.filter(c => c !== res);
+    });
+});
+// Chat: start the agent pipeline
+app.post('/api/chat', async (req, res) => {
+    const { message } = req.body;
+    if (!message)
+        return res.status(400).json({ error: 'Message is required' });
+    // Immediately respond — pipeline runs asynchronously
+    res.json({ message: 'Agent workflow started.' });
+    // Choose pipeline based on mode
+    if (mcpClient.useMCP && mcpClient.connected) {
+        runMCPPipeline(message).catch(err => {
+            console.error('[Pipeline] Unhandled error:', err);
+        });
+    }
+    else {
+        runRESTFallbackPipeline(message).catch(err => {
+            console.error('[Pipeline] Unhandled error:', err);
+        });
+    }
+});
+// AP2 Authorization
+app.post('/api/ap2-authorize', async (req, res) => {
+    const { approve } = req.body;
+    if (activeSession.state !== 'requesting_ap2') {
+        return res.status(400).json({ error: 'No active AP2 request' });
+    }
+    if (approve) {
+        res.json({ success: true, message: 'AP2 Authorization Granted.' });
+        emitLog('info', 'ap2', 'Authorization GRANTED by user.');
+        executeOrderAfterAP2().catch(err => {
+            console.error('[AP2] Post-approval error:', err);
+        });
+    }
+    else {
+        res.json({ success: false, message: 'AP2 Authorization Declined.' });
+        activeSession.state = 'idle';
+        emitStateChange('idle');
+        emitLog('info', 'ap2', 'Authorization DECLINED. Order cancelled.');
+        emitLegacySession();
+        if (restScraper) {
+            await restScraper.close();
+            restScraper = null;
+        }
+        // Flush MCP cart on decline
+        if (mcpClient.useMCP && mcpClient.connected) {
+            try {
+                await mcpClient.flushFoodCart();
+            }
+            catch (_) { }
+        }
+    }
+});
+// Order History
+app.get('/api/orders', async (req, res) => {
+    try {
+        const orders = await db.all(`SELECT * FROM orders ORDER BY id DESC`);
+        res.json(orders);
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+// ─── Order Tracking ───────────────────────────────────────────────────────────
+app.get('/api/track/:orderId?', async (req, res) => {
+    try {
+        const orderId = req.params.orderId || activeSession.orderId;
+        if (!orderId) {
+            return res.status(400).json({ error: 'No order ID provided or active' });
+        }
+        if (!mcpClient.useMCP || !mcpClient.connected) {
+            return res.json({
+                orderId,
+                status: 'placed',
+                eta: activeSession.orderEta || 30,
+                currentStep: 'confirmed',
+                restaurant: activeSession.selectedRestaurant?.name || '',
+                item: activeSession.selectedItem?.name || '',
+                amount: activeSession.orderTotal || 0,
+            });
+        }
+        const trackResult = await mcpClient.trackFoodOrder(orderId);
+        const trackStr = typeof trackResult === 'string' ? trackResult : JSON.stringify(trackResult);
+        // Parse tracking text response
+        let status = 'placed';
+        let eta = activeSession.orderEta || 30;
+        let currentStep = 'confirmed';
+        let riderName = '';
+        let riderPhone = '';
+        if (typeof trackResult === 'string') {
+            const lower = trackResult.toLowerCase();
+            if (lower.includes('delivered')) {
+                status = 'delivered';
+                currentStep = 'delivered';
+            }
+            else if (lower.includes('on the way') || lower.includes('out for delivery')) {
+                status = 'on_the_way';
+                currentStep = 'on_the_way';
+            }
+            else if (lower.includes('picked up') || lower.includes('picked-up')) {
+                status = 'picked_up';
+                currentStep = 'picked_up';
+            }
+            else if (lower.includes('preparing') || lower.includes('being prepared') || lower.includes('cooking')) {
+                status = 'preparing';
+                currentStep = 'preparing';
+            }
+            else if (lower.includes('confirmed') || lower.includes('placed')) {
+                status = 'confirmed';
+                currentStep = 'confirmed';
+            }
+            const etaMatch = trackResult.match(/(\d+)\s*min/i);
+            if (etaMatch)
+                eta = parseInt(etaMatch[1]);
+            const riderMatch = trackResult.match(/rider[:\s]+([A-Za-z\s]+?)(?:\n|,|\||$)/i);
+            if (riderMatch)
+                riderName = riderMatch[1].trim();
+            const phoneMatch = trackResult.match(/(?:phone|contact|call)[:\s]+([\d+\-\s]+)/i);
+            if (phoneMatch)
+                riderPhone = phoneMatch[1].trim();
+        }
+        res.json({
+            orderId,
+            status,
+            eta,
+            currentStep,
+            riderName,
+            riderPhone,
+            restaurant: activeSession.selectedRestaurant?.name || '',
+            item: activeSession.selectedItem?.name || '',
+            amount: activeSession.orderTotal || 0,
+            raw: trackStr.substring(0, 500),
+        });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+// ─── Agent Chat (Post-Order Queries) ──────────────────────────────────────────
+app.post('/api/agent-chat', async (req, res) => {
+    const { orderId, message } = req.body;
+    if (!message)
+        return res.status(400).json({ error: 'Message is required' });
+    try {
+        const targetOrderId = orderId || activeSession.orderId;
+        // Determine intent from message
+        const lower = message.toLowerCase();
+        let response = '';
+        if (lower.includes('how long') || lower.includes('eta') || lower.includes('time') || lower.includes('when')) {
+            // Get tracking info
+            if (targetOrderId && mcpClient.useMCP && mcpClient.connected) {
+                const tracking = await mcpClient.trackFoodOrder(targetOrderId);
+                const trackStr = typeof tracking === 'string' ? tracking : JSON.stringify(tracking);
+                const etaMatch = trackStr.match(/(\d+)\s*min/i);
+                const eta = etaMatch ? parseInt(etaMatch[1]) : (activeSession.orderEta || 30);
+                response = `Your order is estimated to arrive in about ${eta} minutes. ${trackStr.includes('preparing') ? 'The restaurant is currently preparing your food.' : trackStr.includes('on the way') ? 'Your food is on its way!' : ''}`;
+            }
+            else {
+                response = `Your estimated delivery time is ${activeSession.orderEta || 30} minutes.`;
+            }
+        }
+        else if (lower.includes('where') || lower.includes('status') || lower.includes('track')) {
+            if (targetOrderId && mcpClient.useMCP && mcpClient.connected) {
+                const tracking = await mcpClient.trackFoodOrder(targetOrderId);
+                response = typeof tracking === 'string' ? tracking.substring(0, 400) : `Order ${targetOrderId} is being tracked.`;
+            }
+            else {
+                response = `Your order ${targetOrderId || '(unknown)'} has been placed. Check the Swiggy app for live tracking.`;
+            }
+        }
+        else if (lower.includes('rider') || lower.includes('delivery person') || lower.includes('driver')) {
+            if (targetOrderId && mcpClient.useMCP && mcpClient.connected) {
+                const tracking = await mcpClient.trackFoodOrder(targetOrderId);
+                const trackStr = typeof tracking === 'string' ? tracking : JSON.stringify(tracking);
+                const riderMatch = trackStr.match(/rider[:\s]+([^\n|,]+)/i);
+                response = riderMatch
+                    ? `Your delivery partner is ${riderMatch[1].trim()}.`
+                    : 'Rider details are not yet available. They will be assigned once the restaurant finishes preparing your order.';
+            }
+            else {
+                response = 'Rider information will be available once your food is picked up.';
+            }
+        }
+        else if (lower.includes('order') && lower.includes('detail')) {
+            if (targetOrderId && mcpClient.useMCP && mcpClient.connected) {
+                const details = await mcpClient.getFoodOrderDetails(targetOrderId);
+                response = JSON.stringify(details).substring(0, 500);
+            }
+            else {
+                response = `Order: ${activeSession.selectedItem?.name || 'Unknown'} from ${activeSession.selectedRestaurant?.name || 'Unknown'}. Total: ₹${activeSession.orderTotal || 0}.`;
+            }
+        }
+        else {
+            response = `I can help with your order! Try asking: "How long will my order take?", "Where is my food?", or "What are the rider details?"`;
+        }
+        res.json({ response });
+    }
+    catch (err) {
+        res.json({ response: `Sorry, I couldn't get that information right now: ${err.message}` });
+    }
+});
+// ─── Restaurant Resolution ───────────────────────────────────────────────────────
+let restaurantResolve = null;
+app.post('/api/select-restaurant', (req, res) => {
+    const { restaurant } = req.body;
+    if (!restaurant)
+        return res.status(400).json({ error: 'Restaurant is required' });
+    if (restaurantResolve) {
+        emitLog('info', 'agent', `User selected restaurant: ${restaurant.name}`);
+        restaurantResolve(restaurant);
+        restaurantResolve = null;
+        res.json({ success: true });
+    }
+    else {
+        res.status(400).json({ error: 'No active restaurant resolution in progress' });
+    }
+});
+// ─── Coupon Management ────────────────────────────────────────────────────────
+// Coupon step resolver — the pipeline pauses here
+let couponResolve = null;
+app.post('/api/apply-coupon', async (req, res) => {
+    const { code } = req.body;
+    if (!code)
+        return res.status(400).json({ error: 'Coupon code is required' });
+    try {
+        if (!mcpClient.useMCP || !mcpClient.connected) {
+            return res.status(400).json({ error: 'MCP not connected' });
+        }
+        const addressId = activeSession.addressId;
+        const restaurantId = activeSession.selectedRestaurant?.id;
+        if (!addressId || !restaurantId) {
+            return res.status(400).json({ error: 'No active order session' });
+        }
+        emitLog('info', 'mcp', `Applying coupon: ${code}...`);
+        const result = await mcpClient.applyFoodCoupon(code, addressId);
+        const resultStr = typeof result === 'string' ? result : JSON.stringify(result);
+        emitLog('info', 'mcp', `Coupon result: ${resultStr.substring(0, 200)}`);
+        const isSuccess = !resultStr.toLowerCase().includes('failed') && !resultStr.toLowerCase().includes('error') && !resultStr.toLowerCase().includes('not applicable');
+        if (isSuccess) {
+            activeSession.appliedCoupon = code;
+            // Try to extract discount
+            const discountMatch = resultStr.match(/(?:discount|saved?|off)[:\s]*₹?\s*([\d,.]+)/i);
+            if (discountMatch)
+                activeSession.couponDiscount = parseFloat(discountMatch[1].replace(',', ''));
+        }
+        res.json({ success: isSuccess, message: resultStr.substring(0, 300) });
+        // Resume pipeline
+        if (couponResolve) {
+            couponResolve({ type: 'apply', code });
+            couponResolve = null;
+        }
+    }
+    catch (err) {
+        res.json({ success: false, message: err.message });
+    }
+});
+app.post('/api/skip-coupon', (req, res) => {
+    res.json({ success: true });
+    emitLog('info', 'agent', 'Coupon step skipped by user.');
+    if (couponResolve) {
+        couponResolve({ type: 'skip' });
+        couponResolve = null;
+    }
+});
+// ─── Debug Routes (temporary) ─────────────────────────────────────────────────
+app.get('/api/debug/tools', async (req, res) => {
+    try {
+        const tools = await mcpClient.listTools();
+        res.json({ count: tools.length, tools: tools.map(t => ({ name: t.name, description: t.description })) });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.get('/api/debug/addresses', async (req, res) => {
+    try {
+        const addresses = await mcpClient.getAddresses();
+        res.json({ count: addresses.length, addresses });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+app.get('/api/debug/restaurants', async (req, res) => {
+    try {
+        // using a hardcoded address ID from previous output, or getting the first one
+        const addresses = await mcpClient.getAddresses();
+        const addressId = req.query.addressId || (addresses.length > 0 ? addresses[0].id : '');
+        const query = req.query.q || 'coffee';
+        const restaurants = await mcpClient.searchRestaurants(addressId, query);
+        res.json({ count: restaurants.length, restaurants });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+// Temporary debug: fetch raw menu format for any restaurant
+app.get('/api/debug/menu', async (req, res) => {
+    try {
+        const addresses = await mcpClient.getAddresses();
+        const addressId = req.query.addressId || (addresses.length > 0 ? addresses[0].id : '');
+        const q = req.query.q || 'Biryani';
+        const restaurants = await mcpClient.searchRestaurants(addressId, q);
+        if (restaurants.length === 0)
+            return res.json({ error: 'No restaurants found' });
+        const rest = restaurants[0];
+        const fullMenu = await mcpClient.getRestaurantMenu(rest.id, addressId);
+        const menuStr = typeof fullMenu === 'string' ? fullMenu : JSON.stringify(fullMenu);
+        const lines = menuStr.split('\n');
+        res.json({
+            restaurant: rest.name,
+            id: rest.id,
+            totalLines: lines.length,
+            first30Lines: lines.slice(0, 30),
+        });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+// ─── OAuth Auth Routes ────────────────────────────────────────────────────────
+// Step 1: Start the login flow — returns the Swiggy auth URL for the user
+app.get('/api/auth/login', async (req, res) => {
+    try {
+        const authUrl = await mcpClient.oauthManager.getAuthorizationUrl();
+        res.json({ authUrl });
+    }
+    catch (err) {
+        console.error('[Auth] Login initiation failed:', err.message);
+        res.status(500).json({ error: err.message });
+    }
+});
+// Step 2: OAuth callback — Swiggy redirects here with ?code=...&state=...
+app.get('/api/auth/callback', async (req, res) => {
+    const { code, state } = req.query;
+    if (!code) {
+        return res.status(400).send('Missing authorization code');
+    }
+    try {
+        await mcpClient.oauthManager.exchangeCode(code, state);
+        console.log('[Auth] Token exchange successful! Connecting to MCP...');
+        // Now connect to the MCP server with the fresh token
+        await mcpClient.disconnect();
+        await mcpClient.connect();
+        // Redirect to the frontend with success
+        res.send(`
+      <html>
+        <head><title>MealOS — Login Successful</title></head>
+        <body style="background:#0a0a0a;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+          <div style="text-align:center">
+            <h1 style="font-size:2rem;margin-bottom:1rem">✅ Logged into Swiggy</h1>
+            <p style="color:#aaa">You can close this tab and return to MealOS.</p>
+            <script>
+              // Notify the parent window if opened as popup
+              if (window.opener) {
+                window.opener.postMessage({ type: 'swiggy-auth-success' }, '*');
+                setTimeout(() => window.close(), 2000);
+              }
+            </script>
+          </div>
+        </body>
+      </html>
+    `);
+    }
+    catch (err) {
+        console.error('[Auth] Token exchange failed:', err.message);
+        res.status(500).send(`
+      <html>
+        <head><title>MealOS — Login Failed</title></head>
+        <body style="background:#0a0a0a;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+          <div style="text-align:center">
+            <h1 style="font-size:2rem;margin-bottom:1rem">❌ Login Failed</h1>
+            <p style="color:#f87171">${err.message}</p>
+            <p style="color:#aaa;margin-top:1rem">Please try again.</p>
+          </div>
+        </body>
+      </html>
+    `);
+    }
+});
+// Check auth status
+app.get('/api/auth/status', (req, res) => {
+    res.json({
+        authenticated: mcpClient.oauthManager.isAuthenticated,
+        mcpConnected: mcpClient.connected,
+        tokenExpiresIn: mcpClient.oauthManager.tokenExpiresIn,
+    });
+});
+// Logout
+app.post('/api/auth/logout', async (req, res) => {
+    try {
+        await mcpClient.oauthManager.logout();
+        await mcpClient.disconnect();
+        // Reset agent session completely
+        activeSession = freshSession();
+        emitStateChange('idle');
+        emitLegacySession();
+        res.json({ success: true });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+// MCP + System Status
+app.get('/api/status', (req, res) => {
+    res.json({
+        mcpConnected: mcpClient.connected,
+        mode: mcpClient.mode,
+        state: activeSession.state,
+        hasSwiggySession: !!process.env.SWIGGY_SESSION,
+        hasMCPCredentials: mcpClient.useMCP,
+        authenticated: mcpClient.oauthManager.isAuthenticated,
+        tokenExpiresIn: mcpClient.oauthManager.tokenExpiresIn,
+    });
+});
+// Debug: list MCP tool schemas
+app.get('/api/mcp-tools', async (req, res) => {
+    try {
+        const tools = await mcpClient.listTools();
+        const toolName = req.query.tool;
+        if (toolName) {
+            const tool = tools.find(t => t.name === toolName);
+            return res.json(tool || { error: `Tool '${toolName}' not found` });
+        }
+        res.json(tools);
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+// Serve frontend static files in production
+const frontendPath = path.join(__dirname, '../../frontend/dist');
+app.use(express_1.default.static(frontendPath));
+app.get('*', (req, res) => {
+    res.sendFile(path.join(frontendPath, 'index.html'));
+});
+// ─── Startup ──────────────────────────────────────────────────────────────────
+async function start() {
+    await initDb();
+    // Attempt MCP connection if we have a persisted token
+    if (USE_MCP) {
+        if (mcpClient.oauthManager.isAuthenticated) {
+            console.log('[Startup] Found persisted Swiggy token. Connecting to MCP...');
+            await mcpClient.connect();
+        }
+        else {
+            console.log('[Startup] No Swiggy token found. Visit /api/auth/login to authenticate.');
+            console.log('[Startup] MealOS will run in mock mode until you log in.');
+        }
+    }
+    else {
+        console.log('[Startup] MCP disabled (USE_MCP=false). Using REST fallback.');
+    }
+    app.listen(PORT, () => {
+        console.log(`Backend server running on http://localhost:${PORT}`);
+        console.log(`Mode: ${mcpClient.mode} | MCP Connected: ${mcpClient.connected}`);
+        console.log(`Auth: ${mcpClient.oauthManager.isAuthenticated ? 'Authenticated' : 'Not authenticated'}`);
+        console.log(`Real Orders: ${getEnableRealOrder() ? '✅ ENABLED' : '🛒 CART-ONLY (set ENABLE_REAL_ORDER=true to place real orders)'}`);
+    });
+}
+start();
+//# sourceMappingURL=index.js.map

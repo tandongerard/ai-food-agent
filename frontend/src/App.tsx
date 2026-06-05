@@ -7,6 +7,8 @@ import OrderHistory from './components/OrderHistory';
 import ExecutionTrace from './components/ExecutionTrace';
 import OrderTracking from './components/OrderTracking';
 import CartSummary from './components/CartSummary';
+import FeastSummary from './components/FeastSummary';
+import FeastTracker from './components/FeastTracker';
 import CouponSelector from './components/CouponSelector';
 import RestaurantSelector from './components/RestaurantSelector';
 import AgentChat from './components/AgentChat';
@@ -86,6 +88,38 @@ interface CartReadyData {
   toPay: number;
 }
 
+interface FeastAP2Order {
+  restaurant: string;
+  items: Array<{ name: string; price: number; quantity: number }>;
+  eta: number;
+  subtotal: number;
+  delay: number;
+  paymentMethod?: string;
+}
+
+interface FeastCartOrder {
+  restaurant: string;
+  restaurantId: string;
+  deliveryTime: number;
+  items: Array<{ name: string; price: number; quantity: number }>;
+  itemTotal: number;
+  deliveryFee: number;
+  taxes: number;
+  toPay: number;
+  coupon?: string | null;
+  couponDiscount?: number;
+}
+
+interface FeastTrackerOrderData {
+  restaurant: string;
+  items: Array<{ name: string; quantity: number }>;
+  eta: number;
+  toPay: number;
+  orderId: string | null;
+  status: 'queued' | 'placing' | 'placed' | 'delivered' | 'failed';
+  placementDelay: number;
+}
+
 const VERIFICATION_STEPS = [
   { label: 'Intent verified by agent', status: 'waiting' as const },
   { label: 'Merchant signature validated', status: 'waiting' as const },
@@ -123,6 +157,15 @@ const App: React.FC = () => {
   const [showTracking, setShowTracking] = useState(false);
   const [cartReadyData, setCartReadyData] = useState<CartReadyData | null>(null);
   const [showCartSummary, setShowCartSummary] = useState(false);
+
+  // Feast state
+  const [feastAP2Orders, setFeastAP2Orders] = useState<FeastAP2Order[] | null>(null);
+  const [feastGrandTotal, setFeastGrandTotal] = useState(0);
+  const [feastAlignedEta, setFeastAlignedEta] = useState(0);
+  const [showFeastSummary, setShowFeastSummary] = useState(false);
+  const [feastCartOrders, setFeastCartOrders] = useState<FeastCartOrder[]>([]);
+  const [showFeastTracker, setShowFeastTracker] = useState(false);
+  const [feastTrackerOrders, setFeastTrackerOrders] = useState<FeastTrackerOrderData[]>([]);
 
   const isActive = status !== 'idle';
   const isPipeline = isActive && !showTracking;
@@ -294,6 +337,72 @@ const App: React.FC = () => {
             eta: data.data?.eta || selectedRestaurant?.deliveryTime || 30,
           });
           break;
+
+        // ─── Feast Events ───
+        case 'feast_started':
+          // Reset feast state
+          setFeastAP2Orders(null);
+          setFeastCartOrders([]);
+          setShowFeastSummary(false);
+          setShowFeastTracker(false);
+          setFeastTrackerOrders([]);
+          break;
+
+        case 'feast_ap2_required':
+          setFeastAP2Orders(data.data?.orders || []);
+          setFeastGrandTotal(data.data?.grandTotal || 0);
+          setFeastAlignedEta(data.data?.alignedEta || 30);
+          setAP2Data({
+            merchant: 'Feast',
+            item: `${(data.data?.orders || []).length} restaurants`,
+            amount: data.data?.grandTotal || 0,
+            deliveryTime: data.data?.alignedEta || 30,
+          });
+          setShowAP2(true);
+          break;
+
+        case 'feast_cart_ready':
+          setFeastCartOrders(data.data?.orders || []);
+          setFeastGrandTotal(data.data?.grandTotal || 0);
+          setShowFeastSummary(true);
+          break;
+
+        case 'feast_order_queued':
+        case 'feast_order_placing':
+          setShowFeastTracker(true);
+          setFeastTrackerOrders(prev => {
+            const restaurant = data.data?.restaurant;
+            return prev.map(o =>
+              o.restaurant === restaurant
+                ? { ...o, status: data.type === 'feast_order_queued' ? 'queued' as const : 'placing' as const }
+                : o
+            );
+          });
+          break;
+
+        case 'feast_order_placed':
+          setFeastTrackerOrders(prev => {
+            const restaurant = data.data?.restaurant;
+            return prev.map(o =>
+              o.restaurant === restaurant
+                ? { ...o, status: (data.data?.status as any) || 'placed', orderId: data.data?.orderId || null }
+                : o
+            );
+          });
+          break;
+
+        case 'feast_complete':
+          // Refresh tracker with final state
+          if (data.data?.orders) {
+            setFeastTrackerOrders(prev =>
+              prev.map(o => {
+                const match = data.data.orders.find((fo: any) => fo.restaurant === o.restaurant);
+                if (match) return { ...o, status: match.status as any, orderId: match.orderId || o.orderId };
+                return o;
+              })
+            );
+          }
+          break;
       }
       return;
     }
@@ -354,6 +463,14 @@ const App: React.FC = () => {
     setOrderData(null);
     setShowCartSummary(false);
     setCartReadyData(null);
+    // Reset feast state
+    setFeastAP2Orders(null);
+    setShowFeastSummary(false);
+    setFeastCartOrders([]);
+    setShowFeastTracker(false);
+    setFeastTrackerOrders([]);
+    setFeastGrandTotal(0);
+    setFeastAlignedEta(0);
     setStatus('analyzing');
 
     try {
@@ -370,6 +487,20 @@ const App: React.FC = () => {
   /* ─── AP2 ─── */
   const handleAP2Approve = async () => {
     setIsApproving(true);
+
+    // Initialize feast tracker if this is a feast order
+    if (feastAP2Orders && feastAP2Orders.length > 1) {
+      setFeastTrackerOrders(feastAP2Orders.map(fo => ({
+        restaurant: fo.restaurant,
+        items: fo.items.map(i => ({ name: i.name, quantity: i.quantity })),
+        eta: fo.eta,
+        toPay: fo.subtotal,
+        orderId: null,
+        status: 'queued' as const,
+        placementDelay: fo.delay,
+      })));
+    }
+
     const steps = [...VERIFICATION_STEPS];
     for (let i = 0; i < steps.length; i++) {
       steps[i] = { ...steps[i], status: 'processing' };
@@ -456,6 +587,14 @@ const App: React.FC = () => {
     setScheduleInfo(null);
     setCoupons([]);
     setCouponResult(null);
+    // Reset feast state
+    setFeastAP2Orders(null);
+    setShowFeastSummary(false);
+    setFeastCartOrders([]);
+    setShowFeastTracker(false);
+    setFeastTrackerOrders([]);
+    setFeastGrandTotal(0);
+    setFeastAlignedEta(0);
   };
 
   /* ─── Render ─── */
@@ -475,7 +614,30 @@ const App: React.FC = () => {
         />
 
         {/* Hero (idle state) */}
-        {!showTracking && !showCartSummary && <HeroInput onSend={handleSend} isActive={isActive} />}
+        {!showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && <HeroInput onSend={handleSend} isActive={isActive} />}
+
+        {/* Feast Summary (cart-only mode, multi-restaurant) */}
+        {showFeastSummary && feastCartOrders.length > 0 && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
+            <FeastSummary
+              orders={feastCartOrders}
+              grandTotal={feastGrandTotal}
+              onNewOrder={handleNewOrder}
+            />
+          </div>
+        )}
+
+        {/* Feast Tracker (real-order mode, multi-restaurant) */}
+        {showFeastTracker && feastTrackerOrders.length > 0 && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
+            <FeastTracker
+              orders={feastTrackerOrders}
+              grandTotal={feastGrandTotal}
+              alignedEta={feastAlignedEta}
+              onNewOrder={handleNewOrder}
+            />
+          </div>
+        )}
 
         {/* Cart Summary (cart-only mode) */}
         {showCartSummary && cartReadyData && (
@@ -514,7 +676,7 @@ const App: React.FC = () => {
         )}
 
         {/* Pipeline (active state, not tracking) */}
-        {isPipeline && !showTracking && !showCartSummary && (
+        {isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && (
           <div style={{
             display: 'grid',
             gridTemplateColumns: '1fr 380px',
@@ -553,6 +715,9 @@ const App: React.FC = () => {
         discount={ap2Data?.discount}
         toPay={ap2Data?.toPay}
         paymentMethod={ap2Data?.paymentMethod}
+        feastOrders={feastAP2Orders || undefined}
+        grandTotal={feastGrandTotal || undefined}
+        alignedEta={feastAlignedEta || undefined}
         onApprove={handleAP2Approve}
         onDecline={handleAP2Decline}
         isApproving={isApproving}

@@ -1,0 +1,13 @@
+{
+  "name": "ai-food-agent-root",
+  "version": "1.0.0",
+  "description": "Root workspace coordinator for AI Food Ordering Agent",
+  "scripts": {
+    "install:all": "npm install --prefix backend && npm install --prefix frontend",
+    "dev": "npx concurrently \"npm run dev --prefix backend\" \"npm run dev --prefix frontend\"",
+    "deploy:gcp": "gcloud run deploy mealos --source . --region us-central1 --allow-unauthenticated --quiet"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
