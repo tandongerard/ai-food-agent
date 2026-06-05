@@ -1,0 +1,10 @@
+**/node_modules
+**/npm-debug.log
+**/dist
+backend/db.sqlite
+backend/db.sqlite-journal
+backend/.swiggy-token.json
+.env
+.git
+.gitignore
+swiggy-mcp-server-manifest

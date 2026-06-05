@@ -1,0 +1,25 @@
+[OAuth] Loaded valid token from disk (expires in 120 hours).
+[Startup] Found persisted Swiggy token. Connecting to MCP...
+[MCP] Connected to Swiggy Food MCP server.
+[MCP] Available tools: get_addresses, search_restaurants, search_menu, get_restaurant_menu, get_food_cart, update_food_cart, flush_food_cart, place_food_order, fetch_food_coupons, apply_food_coupon, get_food_orders, get_food_order_details, track_food_order, report_error
+Backend server running on http://localhost:3001
+Mode: mcp | MCP Connected: true
+Auth: Authenticated
+[MCP] get_addresses raw result type: string
+[MCP] Parsed 9 addresses from text response
+[MCP] search_restaurants raw result type: string
+[MCP] RAW RESULT:
+ Found 10 restaurants for "Third Wave Coffee":
+1. Third Wave Coffee — Beverages, Bakery, Continental | 4.4★ | 28 min | ₹400 for two (ID: 69903)
+2. Tim Hortons (Ad) — Coffee, Beverages, Cafe, Desserts, sandwich, Fast Food | 4.3★ | 34 min | ₹400 for two (ID: 1007388)
+3. Barista Coffee — Beverages, Snacks, Desserts | 4.3★ | 52 min | ₹350 for two (ID: 25645)
+4. Starbucks Coffee (Ad) — Beverages, Cafe, Snacks, Desserts, Bakery, Ice Cream | 4.4★ | 29 min | ₹400 for two (ID: 350220)
+5. Blue Tokai Coffee Roasters — Cafe, Coffee, Beverages | 4.4★ | 28 min | ₹600 for two (ID: 518778)
+6. abcoffee (Ad) — Beverages, Cafe, Bakery | 4.3★ | 29 min | ₹200 for two (ID: 1018447)
+7. Cafe Coffee Day — Beverages, Cafe, Snacks, Desserts, Burgers, Ice Cream, Bakery, Fast Food, Tea | 4.1★ | 35 min | ₹400 for two (ID: 289167)
+8. Chaayos Chai+Snacks=Relax (Ad) — Beverages, Chaat, Snacks, Bakery, Street Food, healthy, Home Food, Maharashtrian, Italian, Desserts | 4.5★ | 30 min | ₹250 for two (ID: 384149)
+9. Beanlore - Gourmet Sandwiches & Coffee — Cafe | 4.4★ | 40 min | ₹499 for two (ID: 800757)
+10. FLYP Coffee (Ad) — Coffee, wrap, Cafe, Desserts, Beverages, Snacks, Bakery, Juices, sandwich | 4★ | 36 min | ₹200 for two (ID: 1049140)
+
+⚠️ A rich UI widget is being shown to the user with this data. Do NOT repeat or list the same information in your response — the user can already see it. Instead, provide a brief recommendation or ask the user what they'd like to do next.
+[MCP] Parsed 10 restaurants from text response
