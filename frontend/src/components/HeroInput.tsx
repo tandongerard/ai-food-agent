@@ -2,17 +2,24 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Send, Mic, ArrowRight } from 'lucide-react';
 
 interface HeroInputProps {
-  onSend: (message: string) => void;
+  onSend: (message: string, domain: 'food' | 'instamart') => void;
   isActive: boolean;
 }
 
-const SUGGESTIONS = [
+const FOOD_SUGGESTIONS = [
   'Order a cappuccino from Third Wave Coffee',
   'Get me a healthy lunch under ₹500',
   'Chicken biryani to my home address',
 ];
 
+const INSTAMART_SUGGESTIONS = [
+  'Get 2 packets of Nandini milk and some bread',
+  'Order some fresh bananas and apples',
+  'I need some chips and coke for a party',
+];
+
 const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
+  const [domain, setDomain] = useState<'food' | 'instamart'>('food');
   const [input, setInput] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [placeholder, setPlaceholder] = useState('');
@@ -45,7 +52,7 @@ const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
 
     const autoSend = () => {
       const text = inputValueRef.current.trim();
-      if (text) onSend(text);
+      if (text) onSend(text, domain);
       recognitionRef.current?.stop();
       setIsListening(false);
       setInput('');
@@ -71,12 +78,13 @@ const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
     };
 
     return () => { if (silenceTimeoutRef.current) clearTimeout(silenceTimeoutRef.current); };
-  }, [SpeechRecognition, onSend]);
+  }, [SpeechRecognition, onSend, domain]);
 
   // Animated placeholder
   useEffect(() => {
     if (isActive || input) return;
-    const target = SUGGESTIONS[placeholderIdx];
+    const suggestions = domain === 'food' ? FOOD_SUGGESTIONS : INSTAMART_SUGGESTIONS;
+    const target = suggestions[placeholderIdx % suggestions.length];
     let charIdx = 0;
     setPlaceholder('');
     const typeTimer = setInterval(() => {
@@ -85,18 +93,18 @@ const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
         charIdx++;
       } else {
         clearInterval(typeTimer);
-        setTimeout(() => setPlaceholderIdx((placeholderIdx + 1) % SUGGESTIONS.length), 2000);
+        setTimeout(() => setPlaceholderIdx((prev) => (prev + 1) % suggestions.length), 2000);
       }
     }, 50);
     return () => clearInterval(typeTimer);
-  }, [placeholderIdx, isActive, input]);
+  }, [placeholderIdx, isActive, input, domain]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim()) return;
     if (isListening) { recognitionRef.current?.stop(); setIsListening(false); }
     if (silenceTimeoutRef.current) clearTimeout(silenceTimeoutRef.current);
-    onSend(input.trim());
+    onSend(input.trim(), domain);
     setInput('');
   };
 
@@ -112,7 +120,7 @@ const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
       setIsListening(true);
       silenceTimeoutRef.current = setTimeout(() => {
         const text = inputValueRef.current.trim();
-        if (text) onSend(text);
+        if (text) onSend(text, domain);
         recognitionRef.current?.stop();
         setIsListening(false);
         setInput('');
@@ -155,6 +163,30 @@ const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
           />
           <span className="font-mono text-[10px] tracking-wider">AP2</span>
         </div>
+      </div>
+
+      {/* Domain Toggle */}
+      <div className="mb-6 flex p-1 rounded-2xl bg-white/[0.02] border border-white/[0.06]">
+        <button
+          onClick={() => setDomain('food')}
+          className={`px-6 py-2 rounded-xl text-sm font-semibold transition-all duration-300 ${
+            domain === 'food'
+              ? 'bg-swiggy text-white shadow-lg'
+              : 'text-ink-tertiary hover:text-ink-secondary'
+          }`}
+        >
+          Food
+        </button>
+        <button
+          onClick={() => setDomain('instamart')}
+          className={`px-6 py-2 rounded-xl text-sm font-semibold transition-all duration-300 ${
+            domain === 'instamart'
+              ? 'bg-gradient-to-r from-pink-500 to-orange-500 text-white shadow-lg'
+              : 'text-ink-tertiary hover:text-ink-secondary'
+          }`}
+        >
+          Instamart
+        </button>
       </div>
 
       {/* Input */}
@@ -201,10 +233,10 @@ const HeroInput: React.FC<HeroInputProps> = ({ onSend, isActive }) => {
 
       {/* Suggestion chips */}
       <div className="flex flex-wrap justify-center gap-2 mt-6">
-        {SUGGESTIONS.map((s) => (
+        {(domain === 'food' ? FOOD_SUGGESTIONS : INSTAMART_SUGGESTIONS).map((s) => (
           <button
             key={s}
-            onClick={() => onSend(s)}
+            onClick={() => onSend(s, domain)}
             className="text-xs text-ink-tertiary hover:text-swiggy-light px-3 py-1.5 rounded-full border border-white/[0.04] hover:border-swiggy/20 transition-all"
           >
             {s}

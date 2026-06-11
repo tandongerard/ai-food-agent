@@ -9,6 +9,10 @@ import OrderTracking from './components/OrderTracking';
 import CartSummary from './components/CartSummary';
 import FeastSummary from './components/FeastSummary';
 import FeastTracker from './components/FeastTracker';
+import InstamartSummary from './components/InstamartSummary';
+import InstamartTracker from './components/InstamartTracker';
+import InstamartAP2Modal from './components/InstamartAP2Modal';
+import InstamartOrderHistory from './components/InstamartOrderHistory';
 import CouponSelector from './components/CouponSelector';
 import RestaurantSelector from './components/RestaurantSelector';
 import AgentChat from './components/AgentChat';
@@ -93,6 +97,11 @@ interface FeastAP2Order {
   items: Array<{ name: string; price: number; quantity: number }>;
   eta: number;
   subtotal: number;
+  itemTotal: number;
+  deliveryFee: number;
+  taxes: number;
+  coupon?: string | null;
+  couponDiscount?: number;
   delay: number;
   paymentMethod?: string;
 }
@@ -166,6 +175,13 @@ const App: React.FC = () => {
   const [feastCartOrders, setFeastCartOrders] = useState<FeastCartOrder[]>([]);
   const [showFeastTracker, setShowFeastTracker] = useState(false);
   const [feastTrackerOrders, setFeastTrackerOrders] = useState<FeastTrackerOrderData[]>([]);
+
+  // Instamart state
+  const [instamartAP2Data, setInstamartAP2Data] = useState<any>(null);
+  const [instamartCart, setInstamartCart] = useState<any>(null);
+  const [showInstamartTracker, setShowInstamartTracker] = useState(false);
+  const [instamartTrackerData, setInstamartTrackerData] = useState<any>(null);
+  const [showInstamartHistory, setShowInstamartHistory] = useState(false);
 
   const isActive = status !== 'idle';
   const isPipeline = isActive && !showTracking;
@@ -242,7 +258,7 @@ const App: React.FC = () => {
           setStatus(data.state);
           if (data.state === 'requesting_ap2') setShowAP2(true);
           if (data.state === 'applying_coupons') { /* coupons_available event will trigger modal */ }
-          if (data.state === 'completed' || data.state === 'error') {
+          if (data.state === 'scheduling_order' || data.state === 'placing_order' || data.state === 'completed' || data.state === 'error') {
             setShowAP2(false);
             setIsApproving(false);
             setShowCoupons(false);
@@ -320,6 +336,23 @@ const App: React.FC = () => {
 
         case 'order_scheduled':
           setScheduleInfo(data.data);
+          break;
+
+        case 'order_cancelled':
+          setScheduleInfo(null);
+          setStatus('idle');
+          setShowAP2(false);
+          setIsApproving(false);
+          setShowTracking(false);
+          setShowCartSummary(false);
+          // Reset feast state on cancel
+          setFeastAP2Orders(null);
+          setShowFeastSummary(false);
+          setFeastCartOrders([]);
+          setShowFeastTracker(false);
+          setFeastTrackerOrders([]);
+          setFeastGrandTotal(0);
+          setFeastAlignedEta(0);
           break;
 
         case 'cart_ready':
@@ -403,6 +436,39 @@ const App: React.FC = () => {
             );
           }
           break;
+        // ─── Instamart Events ───
+        case 'im_ap2_required':
+          setInstamartAP2Data(data.data);
+          setAP2Data({
+            merchant: 'Instamart',
+            item: `${data.data.items.length} items`,
+            amount: data.data.subtotal,
+            deliveryTime: data.data.delay || 15,
+            toPay: data.data.toPay,
+            discount: 0
+          });
+          setShowAP2(true);
+          break;
+          
+        case 'im_cart_ready':
+          setInstamartCart(data.data);
+          break;
+          
+        case 'im_order_queued':
+        case 'im_order_placing':
+          setShowInstamartTracker(true);
+          setInstamartTrackerData({ status: data.type === 'im_order_queued' ? 'queued' : 'placing', ...data.data });
+          break;
+          
+        case 'im_order_placed':
+          setShowInstamartTracker(true);
+          setInstamartTrackerData({ status: 'placed', ...data.data });
+          break;
+          
+        case 'im_order_failed':
+          setShowInstamartTracker(true);
+          setInstamartTrackerData({ status: 'failed', error: data.data?.error });
+          break;
       }
       return;
     }
@@ -445,7 +511,7 @@ const App: React.FC = () => {
   }, [selectedRestaurant, ap2Data]);
 
   /* ─── Send ─── */
-  const handleSend = async (message: string) => {
+  const handleSend = async (message: string, domain: 'food' | 'instamart' = 'food') => {
     setUserQuery(message);
     setLogs([]);
     setToolCalls([]);
@@ -469,15 +535,23 @@ const App: React.FC = () => {
     setFeastCartOrders([]);
     setShowFeastTracker(false);
     setFeastTrackerOrders([]);
+    setFeastTrackerOrders([]);
     setFeastGrandTotal(0);
     setFeastAlignedEta(0);
+    
+    // Reset Instamart state
+    setInstamartAP2Data(null);
+    setInstamartCart(null);
+    setShowInstamartTracker(false);
+    setInstamartTrackerData(null);
+    
     setStatus('analyzing');
 
     try {
       await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ message, domain }),
       });
     } catch {
       setStatus('idle');
@@ -514,7 +588,7 @@ const App: React.FC = () => {
       await fetch('/api/ap2-authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approve: true }),
+        body: JSON.stringify({ approve: true, imData: instamartAP2Data }),
       });
     } catch {}
   };
@@ -572,6 +646,13 @@ const App: React.FC = () => {
     } catch {}
   };
 
+  /* ─── Cancel Scheduled Order ─── */
+  const handleCancelScheduled = async () => {
+    try {
+      await fetch('/api/cancel-scheduled-order', { method: 'POST' });
+    } catch {}
+  };
+
   /* ─── New Order ─── */
   const handleNewOrder = () => {
     setStatus('idle');
@@ -595,6 +676,11 @@ const App: React.FC = () => {
     setFeastTrackerOrders([]);
     setFeastGrandTotal(0);
     setFeastAlignedEta(0);
+    // Reset Instamart state
+    setInstamartCart(null);
+    setShowInstamartTracker(false);
+    setInstamartTrackerData(null);
+    setInstamartAP2Data(null);
   };
 
   /* ─── Render ─── */
@@ -605,16 +691,20 @@ const App: React.FC = () => {
       <div className="relative z-10 flex flex-col min-h-screen">
         <Header
           status={status}
-          orderCount={orders.length}
+          orderCount={orders.filter(o => o.restaurant !== 'Instamart').length}
           onOpenHistory={() => setShowHistory(true)}
           isActive={isActive}
           authenticated={authenticated}
           onLogin={handleLogin}
           onLogout={handleLogout}
+          imOrderCount={orders.filter(o => o.restaurant === 'Instamart').length}
+          onOpenInstamartHistory={() => setShowInstamartHistory(true)}
         />
 
         {/* Hero (idle state) */}
-        {!showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && <HeroInput onSend={handleSend} isActive={isActive} />}
+        {!showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker && (
+          <HeroInput onSend={handleSend} isActive={isActive} />
+        )}
 
         {/* Feast Summary (cart-only mode, multi-restaurant) */}
         {showFeastSummary && feastCartOrders.length > 0 && (
@@ -636,6 +726,20 @@ const App: React.FC = () => {
               alignedEta={feastAlignedEta}
               onNewOrder={handleNewOrder}
             />
+          </div>
+        )}
+
+        {/* Instamart Summary */}
+        {instamartCart && !showInstamartTracker && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
+            <InstamartSummary cart={instamartCart} onNewOrder={handleNewOrder} />
+          </div>
+        )}
+
+        {/* Instamart Tracker */}
+        {showInstamartTracker && instamartTrackerData && (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
+            <InstamartTracker order={instamartTrackerData} onNewOrder={handleNewOrder} />
           </div>
         )}
 
@@ -676,7 +780,7 @@ const App: React.FC = () => {
         )}
 
         {/* Pipeline (active state, not tracking) */}
-        {isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && (
+        {isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker && (
           <div style={{
             display: 'grid',
             gridTemplateColumns: '1fr 380px',
@@ -694,6 +798,7 @@ const App: React.FC = () => {
               addressLabel={addressLabel}
               cartTotal={cartTotal}
               scheduleInfo={scheduleInfo}
+              onCancelScheduled={status === 'scheduling_order' ? handleCancelScheduled : undefined}
             />
             <ExecutionTrace
               logs={logs}
@@ -705,24 +810,49 @@ const App: React.FC = () => {
       </div>
 
       {/* AP2 Modal */}
-      <AP2Modal
-        isOpen={showAP2}
-        merchant={ap2Data?.merchant || 'Swiggy'}
-        item={ap2Data?.item || ''}
-        amount={ap2Data?.amount || 0}
-        deliveryTime={ap2Data?.deliveryTime || 30}
-        coupon={ap2Data?.coupon}
-        discount={ap2Data?.discount}
-        toPay={ap2Data?.toPay}
-        paymentMethod={ap2Data?.paymentMethod}
-        feastOrders={feastAP2Orders || undefined}
-        grandTotal={feastGrandTotal || undefined}
-        alignedEta={feastAlignedEta || undefined}
-        onApprove={handleAP2Approve}
-        onDecline={handleAP2Decline}
-        isApproving={isApproving}
-        verificationSteps={verificationSteps}
-      />
+      {!instamartAP2Data && (
+        <AP2Modal
+          isOpen={showAP2}
+          merchant={ap2Data?.merchant || 'Swiggy'}
+          item={ap2Data?.item || ''}
+          amount={ap2Data?.amount || 0}
+          deliveryTime={ap2Data?.deliveryTime || 30}
+          coupon={ap2Data?.coupon}
+          discount={ap2Data?.discount}
+          toPay={ap2Data?.toPay}
+          paymentMethod={ap2Data?.paymentMethod}
+          feastOrders={feastAP2Orders || undefined}
+          grandTotal={feastGrandTotal || undefined}
+          alignedEta={feastAlignedEta || undefined}
+          onApprove={handleAP2Approve}
+          onDecline={handleAP2Decline}
+          isApproving={isApproving}
+          verificationSteps={verificationSteps}
+        />
+      )}
+
+      {/* Instamart AP2 Modal */}
+      {instamartAP2Data && (
+        <InstamartAP2Modal
+          isOpen={showAP2}
+          merchant="Instamart"
+          items={instamartAP2Data.items}
+          subtotal={instamartAP2Data.subtotal}
+          deliveryFee={instamartAP2Data.deliveryFee}
+          taxes={instamartAP2Data.taxes}
+          handlingFee={instamartAP2Data.handlingFee}
+          smallCartFee={instamartAP2Data.smallCartFee}
+          toPay={instamartAP2Data.toPay}
+          deliveryTime={instamartAP2Data.delay || 15}
+          coupon={ap2Data?.coupon}
+          discount={ap2Data?.discount}
+          paymentMethod={ap2Data?.paymentMethod}
+          onApprove={handleAP2Approve}
+          onDecline={handleAP2Decline}
+          isApproving={isApproving}
+          verificationSteps={verificationSteps}
+        />
+      )}
 
       {/* Coupon Selector Modal */}
       <CouponSelector
@@ -745,7 +875,14 @@ const App: React.FC = () => {
       <OrderHistory
         isOpen={showHistory}
         onClose={() => setShowHistory(false)}
-        orders={orders}
+        orders={orders.filter(o => o.restaurant !== 'Instamart')}
+      />
+
+      {/* Instamart Order History */}
+      <InstamartOrderHistory
+        isOpen={showInstamartHistory}
+        onClose={() => setShowInstamartHistory(false)}
+        orders={orders.filter((o: any) => o.restaurant === 'Instamart')}
       />
     </div>
   );

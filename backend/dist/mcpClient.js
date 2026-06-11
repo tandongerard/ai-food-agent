@@ -256,7 +256,6 @@ class OAuthManager {
 }
 exports.OAuthManager = OAuthManager;
 // ─── MCP Client Wrapper ──────────────────────────────────────────────────────
-const MCP_SERVER_URL = 'https://mcp.swiggy.com/food';
 class SwiggyMCPClient {
     client = null;
     transport = null;
@@ -264,8 +263,10 @@ class SwiggyMCPClient {
     _connected = false;
     _useMCP;
     onToolCall = null;
-    constructor(useMCP = true) {
+    mcpServerUrl;
+    constructor(useMCP = true, domain = 'food') {
         this._useMCP = useMCP;
+        this.mcpServerUrl = domain === 'im' ? 'https://mcp.swiggy.com/im' : 'https://mcp.swiggy.com/food';
         this.oauth = new OAuthManager();
         // Auto-set token from env if available
         const envToken = process.env.SWIGGY_MCP_ACCESS_TOKEN;
@@ -293,7 +294,7 @@ class SwiggyMCPClient {
             return;
         }
         try {
-            const url = new URL(MCP_SERVER_URL);
+            const url = new URL(this.mcpServerUrl);
             // Build headers with OAuth token if available
             const headers = {};
             if (this.oauth.isAuthenticated) {
@@ -597,6 +598,47 @@ class SwiggyMCPClient {
     async getFoodOrderDetails(orderId) {
         return this.callTool('get_food_order_details', { orderId });
     }
+    // ─── Instamart Methods ────────────────────────────────────────────────────
+    async searchProducts(query, addressId) {
+        const params = { query };
+        if (addressId)
+            params.addressId = addressId;
+        return this.callTool('search_products', params);
+    }
+    async updateInstamartCart(items, addressId) {
+        const params = { items };
+        if (addressId)
+            params.addressId = addressId;
+        return this.callTool('update_cart', params);
+    }
+    async getInstamartCart(addressId) {
+        const params = {};
+        if (addressId)
+            params.addressId = addressId;
+        return this.callTool('get_cart', params);
+    }
+    async clearInstamartCart() {
+        return this.callTool('clear_cart');
+    }
+    async checkoutInstamart(addressId, paymentMethod) {
+        const params = { addressId };
+        if (paymentMethod)
+            params.paymentMethod = paymentMethod;
+        return this.callTool('checkout', params);
+    }
+    async trackInstamartOrder(orderId) {
+        const params = {};
+        if (orderId)
+            params.orderId = orderId;
+        return this.callTool('track_order', params);
+    }
+    async getInstamartOrderDetails(orderId) {
+        return this.callTool('get_order_details', { orderId });
+    }
+    async getInstamartOrders() {
+        return this.callTool('get_orders');
+    }
+    // ─── Common Methods ───────────────────────────────────────────────────────
     /** Report an error to MCP server for diagnostics */
     async reportError(error, context) {
         await this.callTool('report_error', { error, context });

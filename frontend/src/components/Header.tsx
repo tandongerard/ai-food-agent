@@ -9,6 +9,8 @@ interface HeaderProps {
   authenticated?: boolean;
   onLogin?: () => void;
   onLogout?: () => void;
+  imOrderCount?: number;
+  onOpenInstamartHistory?: () => void;
 }
 
 const Header: React.FC<HeaderProps> = ({
@@ -19,6 +21,8 @@ const Header: React.FC<HeaderProps> = ({
   authenticated = false,
   onLogin,
   onLogout,
+  imOrderCount = 0,
+  onOpenInstamartHistory,
 }) => {
   const getStatusInfo = () => {
     if (status === 'idle' || status === 'completed') return { label: 'READY', dotClass: 'online' };
@@ -89,6 +93,22 @@ const Header: React.FC<HeaderProps> = ({
               </span>
             )}
           </button>
+
+          {/* Instamart History */}
+          {onOpenInstamartHistory && (
+            <button
+              onClick={onOpenInstamartHistory}
+              className="flex items-center gap-1.5 text-ink-tertiary hover:text-ink-secondary transition-colors text-xs"
+            >
+              <History className="w-3.5 h-3.5 text-pink-500" />
+              <span className="hidden sm:inline">IM History</span>
+              {imOrderCount > 0 && (
+                <span className="min-w-[16px] h-[16px] rounded-full bg-gradient-to-r from-pink-500 to-orange-500 text-white text-[9px] font-bold flex items-center justify-center">
+                  {imOrderCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </div>
     </header>

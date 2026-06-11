@@ -7,6 +7,11 @@ interface FeastOrderAP2 {
   items: Array<{ name: string; price: number; quantity: number }>;
   eta: number;
   subtotal: number;
+  itemTotal: number;
+  deliveryFee: number;
+  taxes: number;
+  coupon?: string | null;
+  couponDiscount?: number;
   delay: number;
   paymentMethod?: string;
 }
@@ -172,6 +177,7 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
                           </div>
                           <span className="text-[10px] text-ink-tertiary">{fo.eta} min</span>
                         </div>
+                        {/* Items */}
                         <div className="space-y-1">
                           {fo.items.map((it, j) => (
                             <div key={j} className="flex justify-between text-xs">
@@ -180,9 +186,34 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
                             </div>
                           ))}
                         </div>
-                        <div className="border-t border-white/[0.04] mt-2 pt-2 flex justify-between">
-                          <span className="text-xs text-ink-tertiary">Subtotal</span>
-                          <span className="text-sm font-bold text-accent-swiggy font-mono">₹{fo.subtotal.toFixed(0)}</span>
+                        {/* Bill Breakdown */}
+                        <div className="border-t border-white/[0.04] mt-2 pt-2 space-y-1">
+                          <div className="flex justify-between text-xs">
+                            <span className="text-ink-tertiary">Item Total</span>
+                            <span className="text-ink-secondary font-mono">₹{fo.itemTotal?.toFixed(0) || fo.subtotal?.toFixed(0)}</span>
+                          </div>
+                          {fo.coupon && (fo.couponDiscount || 0) > 0 && (
+                            <div className="flex justify-between text-xs">
+                              <span className="text-accent-swiggy">🏷 {fo.coupon}</span>
+                              <span className="text-accent-swiggy font-mono font-medium">−₹{(fo.couponDiscount || 0).toFixed(0)}</span>
+                            </div>
+                          )}
+                          <div className="flex justify-between text-xs">
+                            <span className="text-ink-tertiary">Delivery Fee</span>
+                            <span className={`font-mono ${fo.deliveryFee > 0 ? 'text-ink-secondary' : 'text-emerald'}`}>
+                              {fo.deliveryFee > 0 ? `₹${fo.deliveryFee.toFixed(0)}` : 'FREE'}
+                            </span>
+                          </div>
+                          {fo.taxes > 0 && (
+                            <div className="flex justify-between text-xs">
+                              <span className="text-ink-tertiary">GST & Charges</span>
+                              <span className="text-ink-secondary font-mono">₹{fo.taxes.toFixed(0)}</span>
+                            </div>
+                          )}
+                          <div className="border-t border-white/[0.04] mt-1 pt-1 flex justify-between">
+                            <span className="text-xs font-semibold text-ink-primary">To Pay</span>
+                            <span className="text-sm font-bold text-accent-swiggy font-mono">₹{fo.subtotal.toFixed(0)}</span>
+                          </div>
                         </div>
                         {fo.delay > 0 && (
                           <div className="text-[10px] text-ink-tertiary mt-1">⏱ Placing {fo.delay} min after approval</div>

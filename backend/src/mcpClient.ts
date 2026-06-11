@@ -360,8 +360,6 @@ export class OAuthManager {
 
 // ─── MCP Client Wrapper ──────────────────────────────────────────────────────
 
-const MCP_SERVER_URL = 'https://mcp.swiggy.com/food';
-
 export class SwiggyMCPClient {
   private client: Client | null = null;
   private transport: StreamableHTTPClientTransport | null = null;
@@ -369,9 +367,11 @@ export class SwiggyMCPClient {
   private _connected: boolean = false;
   private _useMCP: boolean;
   private onToolCall: ToolCallLogger | null = null;
+  private mcpServerUrl: string;
 
-  constructor(useMCP: boolean = true) {
+  constructor(useMCP: boolean = true, domain: 'food' | 'im' = 'food') {
     this._useMCP = useMCP;
+    this.mcpServerUrl = domain === 'im' ? 'https://mcp.swiggy.com/im' : 'https://mcp.swiggy.com/food';
     this.oauth = new OAuthManager();
 
     // Auto-set token from env if available
@@ -406,7 +406,7 @@ export class SwiggyMCPClient {
     }
 
     try {
-      const url = new URL(MCP_SERVER_URL);
+      const url = new URL(this.mcpServerUrl);
 
       // Build headers with OAuth token if available
       const headers: Record<string, string> = {};
@@ -499,16 +499,35 @@ export class SwiggyMCPClient {
       const durationMs = Date.now() - start;
 
       // MCP SDK returns { content: [{ type, text }] } — extract the data
-      let data: T;
+      let data: T | undefined = undefined;
+      let fullText = '';
       const content = result.content as Array<{ type: string; text?: string }>;
-      if (content && content.length > 0 && content[0].text) {
-        try {
-          data = JSON.parse(content[0].text) as T;
-        } catch {
-          data = content[0].text as unknown as T;
+      if (content && content.length > 0) {
+        for (const block of content) {
+          if (!block.text) continue;
+          fullText += block.text + '\n';
+          
+          // Try to extract JSON from this block (it might be prefixed with "Data:\n")
+          let jsonStr = block.text;
+          if (jsonStr.startsWith('Data:\n')) {
+            jsonStr = jsonStr.replace('Data:\n', '');
+          }
+          try {
+            const parsed = JSON.parse(jsonStr);
+            if (typeof parsed === 'object' && parsed !== null) {
+               data = parsed as T;
+            }
+          } catch {
+            // Ignore parse errors, continue to next block
+          }
         }
-      } else {
-        data = result as unknown as T;
+      }
+      
+      if (data === undefined) {
+         data = fullText.trim() as unknown as T;
+      }
+      if (data === undefined) {
+         data = result as unknown as T;
       }
 
       this.onToolCall?.({
@@ -744,6 +763,56 @@ export class SwiggyMCPClient {
   async getFoodOrderDetails(orderId: string): Promise<OrderDetails> {
     return this.callTool<OrderDetails>('get_food_order_details', { orderId });
   }
+
+  // ─── Instamart Methods ────────────────────────────────────────────────────
+
+  async searchProducts(query: string, addressId?: string): Promise<any> {
+    const params: Record<string, unknown> = { query };
+    if (addressId) params.addressId = addressId;
+    return this.callTool<any>('search_products', params);
+  }
+
+  async updateInstamartCart(items: any[], addressId?: string): Promise<any> {
+    const formattedItems = items.map(item => ({
+      spinId: item.spinId || item.itemId || item.id,
+      quantity: item.quantity
+    }));
+    const params: Record<string, unknown> = { items: formattedItems };
+    if (addressId) params.selectedAddressId = addressId;
+    return this.callTool<any>('update_cart', params);
+  }
+
+  async getInstamartCart(addressId?: string): Promise<any> {
+    const params: Record<string, unknown> = {};
+    if (addressId) params.addressId = addressId;
+    return this.callTool<any>('get_cart', params);
+  }
+
+  async clearInstamartCart(): Promise<any> {
+    return this.callTool('clear_cart');
+  }
+
+  async checkoutInstamart(addressId: string, paymentMethod?: string): Promise<any> {
+    const params: Record<string, unknown> = { addressId };
+    if (paymentMethod) params.paymentMethod = paymentMethod;
+    return this.callTool<any>('checkout', params);
+  }
+
+  async trackInstamartOrder(orderId?: string): Promise<any> {
+    const params: Record<string, unknown> = {};
+    if (orderId) params.orderId = orderId;
+    return this.callTool<any>('track_order', params);
+  }
+
+  async getInstamartOrderDetails(orderId: string): Promise<any> {
+    return this.callTool<any>('get_order_details', { orderId });
+  }
+
+  async getInstamartOrders(): Promise<any> {
+    return this.callTool<any>('get_orders');
+  }
+
+  // ─── Common Methods ───────────────────────────────────────────────────────
 
   /** Report an error to MCP server for diagnostics */
   async reportError(error: string, context?: Record<string, unknown>): Promise<void> {

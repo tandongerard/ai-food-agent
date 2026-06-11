@@ -135,7 +135,8 @@ export declare class SwiggyMCPClient {
     private _connected;
     private _useMCP;
     private onToolCall;
-    constructor(useMCP?: boolean);
+    private mcpServerUrl;
+    constructor(useMCP?: boolean, domain?: 'food' | 'im');
     get useMCP(): boolean;
     get connected(): boolean;
     get mode(): 'mcp' | 'rest';
@@ -188,6 +189,14 @@ export declare class SwiggyMCPClient {
     getFoodOrders(): Promise<OrderSummary[]>;
     /** Get details for a specific order */
     getFoodOrderDetails(orderId: string): Promise<OrderDetails>;
+    searchProducts(query: string, addressId?: string): Promise<any>;
+    updateInstamartCart(items: CartItem[], addressId?: string): Promise<any>;
+    getInstamartCart(addressId?: string): Promise<any>;
+    clearInstamartCart(): Promise<any>;
+    checkoutInstamart(addressId: string, paymentMethod?: string): Promise<any>;
+    trackInstamartOrder(orderId?: string): Promise<any>;
+    getInstamartOrderDetails(orderId: string): Promise<any>;
+    getInstamartOrders(): Promise<any>;
     /** Report an error to MCP server for diagnostics */
     reportError(error: string, context?: Record<string, unknown>): Promise<void>;
     get oauthManager(): OAuthManager;

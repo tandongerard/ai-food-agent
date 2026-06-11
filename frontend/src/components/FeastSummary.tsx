@@ -203,6 +203,18 @@ const FeastSummary: React.FC<FeastSummaryProps> = ({ orders, grandTotal, onNewOr
               gap: 6,
             }}
           >
+            <div
+              style={{
+                fontSize: '0.65rem',
+                fontFamily: "'JetBrains Mono', monospace",
+                color: 'var(--text-tertiary)',
+                letterSpacing: '0.1em',
+                textTransform: 'uppercase',
+                marginBottom: 10,
+              }}
+            >
+              Bill Details
+            </div>
             <BillRow label="Item Total" value={`₹${order.itemTotal.toFixed(0)}`} />
             {order.coupon && (order.couponDiscount || 0) > 0 && (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -216,14 +228,14 @@ const FeastSummary: React.FC<FeastSummaryProps> = ({ orders, grandTotal, onNewOr
               </div>
             )}
             <BillRow
-              label="Delivery"
+              label="Delivery Fee"
               value={order.deliveryFee > 0 ? `₹${order.deliveryFee.toFixed(0)}` : 'FREE'}
               valueColor={order.deliveryFee === 0 ? 'var(--accent-emerald)' : undefined}
             />
-            {order.taxes > 0 && <BillRow label="Taxes & Charges" value={`₹${order.taxes.toFixed(0)}`} />}
+            {order.taxes > 0 && <BillRow label="GST & Charges" value={`₹${order.taxes.toFixed(0)}`} />}
             <div style={{ height: 1, background: 'rgba(255, 255, 255, 0.06)', margin: '2px 0' }} />
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-primary)' }}>Subtotal</span>
+              <span style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-primary)' }}>To Pay</span>
               <span
                 style={{
                   fontSize: '1rem',

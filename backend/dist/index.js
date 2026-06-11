@@ -44,6 +44,7 @@ const sqlite_1 = require("sqlite");
 const path = __importStar(require("path"));
 const fs = __importStar(require("fs"));
 const mcpClient_1 = require("./mcpClient");
+const instamartPipeline_1 = require("./instamartPipeline");
 const swiggyScraper_1 = require("./swiggyScraper");
 dotenv_1.default.config();
 const app = (0, express_1.default)();
@@ -146,7 +147,70 @@ function getEnableRealOrder() {
     }
     return process.env.ENABLE_REAL_ORDER === 'true';
 }
-const mcpClient = new mcpClient_1.SwiggyMCPClient(USE_MCP);
+function getEnableRealInstamartOrder() {
+    try {
+        const envPath = path.resolve(process.cwd(), '.env');
+        if (fs.existsSync(envPath)) {
+            const envConfig = dotenv_1.default.parse(fs.readFileSync(envPath));
+            if (envConfig.ENABLE_REAL_INSTAMART_ORDER !== undefined) {
+                return envConfig.ENABLE_REAL_INSTAMART_ORDER === 'true';
+            }
+        }
+    }
+    catch (err) {
+        // fallback
+    }
+    return process.env.ENABLE_REAL_INSTAMART_ORDER === 'true';
+}
+function getRealAddress(addressId, addresses) {
+    return addresses.find(a => a.id === addressId);
+}
+async function resolveAddressForPrompt(client, message) {
+    const addresses = await client.getAddresses();
+    if (!addresses || addresses.length === 0)
+        return null;
+    let address = null;
+    const messageLower = message.toLowerCase();
+    const candidates = [];
+    for (const addr of addresses) {
+        if (addr.annotation) {
+            candidates.push({ addr, label: addr.annotation.trim().toLowerCase(), length: addr.annotation.trim().length, type: 'annotation' });
+        }
+        const contactName = addr.address?.split(',')[0]?.trim();
+        if (contactName && contactName.length > 2) {
+            candidates.push({ addr, label: contactName.toLowerCase(), length: contactName.length, type: 'contact' });
+        }
+    }
+    candidates.sort((a, b) => b.length - a.length);
+    for (const candidate of candidates) {
+        const escaped = candidate.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`\\b${escaped}\\b`, 'i').test(messageLower)) {
+            address = candidate.addr;
+            break;
+        }
+    }
+    if (!address) {
+        const keywords = ['work', 'office', 'home', 'other'];
+        for (const kw of keywords) {
+            if (new RegExp(`\\b${kw}\\b`, 'i').test(message)) {
+                const found = addresses.find((a) => new RegExp(`\\b${kw}\\b`, 'i').test(a.annotation || ''));
+                if (found) {
+                    address = found;
+                    break;
+                }
+            }
+        }
+    }
+    if (!address)
+        address = addresses.find((a) => /home/i.test(a.annotation || '')) || addresses[0];
+    if (activeSession) {
+        activeSession.addressId = address.id;
+        activeSession.addressLabel = address.annotation ? `${address.annotation} (${address.address})` : address.address;
+    }
+    return address;
+}
+const mcpClient = new mcpClient_1.SwiggyMCPClient(USE_MCP, 'food');
+const mcpInstamartClient = new mcpClient_1.SwiggyMCPClient(USE_MCP, 'im');
 // REST fallback scraper (used when MCP is off)
 let restScraper = null;
 function freshSession() {
@@ -172,6 +236,28 @@ function freshSession() {
     };
 }
 let activeSession = freshSession();
+// ─── Scheduled Order Cancellation ─────────────────────────────────────────────
+let scheduledOrderAbort = null;
+class OrderCancelledError extends Error {
+    constructor() {
+        super('ORDER_CANCELLED');
+        this.name = 'OrderCancelledError';
+    }
+}
+function cancellableSleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal.aborted) {
+            reject(new OrderCancelledError());
+            return;
+        }
+        const timer = setTimeout(resolve, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(new OrderCancelledError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
 let sseClients = [];
 function broadcast(event) {
     const data = JSON.stringify(event);
@@ -647,18 +733,57 @@ async function runFeastPipeline(message, feastOrders) {
             try {
                 const couponsResult = await mcpClient.fetchFoodCoupons(selectedRestaurant.id, address.id);
                 const couponsStr = typeof couponsResult === 'string' ? couponsResult : (JSON.stringify(couponsResult) || '');
-                const couponMatch = couponsStr.match(/-\s*(\S+)\s*\[.*?APPLICABLE.*?\]/i);
-                if (couponMatch) {
-                    const couponCode = couponMatch[1].trim();
-                    try {
-                        await mcpClient.applyFoodCoupon(couponCode, address.id);
-                        fOrder.appliedCoupon = couponCode;
-                        emitLog('info', 'agent', `${orderLabel}: Applied coupon ${couponCode}`);
+                emitLog('info', 'mcp', `${orderLabel}: Fetching coupons...`);
+                // Parse coupons using same robust logic as single-restaurant pipeline
+                let bestCouponCode = null;
+                if (couponsStr) {
+                    const cLines = couponsStr.split('\n');
+                    for (const cLine of cLines) {
+                        // Format 1: "  - FLAT125 [✅ APPLICABLE] — Save ₹125 on this order!"
+                        const mcpMatch = cLine.match(/[-•]\s*(\S+)\s*\[([^\]]*)\]\s*[—–-]\s*(.+)/);
+                        if (mcpMatch) {
+                            const statusBadge = mcpMatch[2].trim();
+                            if (statusBadge.includes('APPLICABLE') && !statusBadge.includes('NOT')) {
+                                bestCouponCode = mcpMatch[1].trim();
+                                break;
+                            }
+                            continue;
+                        }
+                        // Format 2: "1. TRYNEW — Get ₹125 off | Min order ₹199"
+                        const numberedMatch = cLine.match(/^\d+\.\s*(\S+)\s*[—–-]\s*(.+)/);
+                        if (numberedMatch) {
+                            const notApplicable = cLine.toLowerCase().includes('not applicable') || cLine.toLowerCase().includes('not valid');
+                            if (!notApplicable) {
+                                bestCouponCode = numberedMatch[1].trim();
+                                break;
+                            }
+                        }
                     }
-                    catch (_) { }
+                }
+                if (bestCouponCode) {
+                    try {
+                        const applyResult = await mcpClient.applyFoodCoupon(bestCouponCode, address.id);
+                        fOrder.appliedCoupon = bestCouponCode;
+                        emitLog('info', 'agent', `${orderLabel}: Applied coupon ${bestCouponCode}`);
+                        // Extract discount from apply result
+                        const applyStr = typeof applyResult === 'string' ? applyResult : JSON.stringify(applyResult);
+                        const savedMatch = applyStr.match(/Discount:\s*-?₹?([\d,.]+)/i) || applyStr.match(/sav(?:e|ing|ed)\s*₹?\s*([\d,.]+)/i) || applyStr.match(/₹\s*([\d,.]+)\s*(?:off|discount)/i);
+                        if (savedMatch) {
+                            fOrder.couponDiscount = parseFloat(savedMatch[1].replace(',', ''));
+                            emitLog('info', 'agent', `${orderLabel}: Coupon ${bestCouponCode} saves ₹${fOrder.couponDiscount}`);
+                        }
+                    }
+                    catch (applyErr) {
+                        emitLog('warn', 'mcp', `${orderLabel}: Could not apply coupon ${bestCouponCode}: ${applyErr.message}`);
+                    }
+                }
+                else {
+                    emitLog('info', 'agent', `${orderLabel}: No applicable coupons found.`);
                 }
             }
-            catch (_) { }
+            catch (_) {
+                emitLog('info', 'agent', `${orderLabel}: Coupon fetch skipped.`);
+            }
             // Get final cart with accurate totals
             const cartResult = await mcpClient.getFoodCart(address.id, selectedRestaurant.name);
             const cartStr = typeof cartResult === 'string' ? cartResult : JSON.stringify(cartResult);
@@ -683,8 +808,8 @@ async function runFeastPipeline(message, feastOrders) {
             const paymentMatch = cartStr.match(/payment\s*methods?\s*:\s*(.+?)(?:\n|$|Cart widget)/i);
             if (paymentMatch)
                 paymentMethod = paymentMatch[1].trim();
-            // Coupon discount
-            const discountMatch = cartStr.match(/discount[:\s]*-?₹?\s*([\d,.]+)/i);
+            // Coupon discount — matches both "discount: -₹29" and "Coupon (CODE): -₹29"
+            const discountMatch = cartStr.match(/(?:discount|coupon\s*\([^)]*\))[:\s]*-?₹?\s*([\d,.]+)/i);
             if (discountMatch)
                 fOrder.couponDiscount = parseFloat(discountMatch[1].replace(',', ''));
             fOrder.capturedCart = {
@@ -756,109 +881,200 @@ async function executeFeastAfterAP2() {
     const feast = activeSession.feast;
     const isRealOrder = getEnableRealOrder();
     const addressId = activeSession.addressId;
-    emitStateChange('placing_order');
-    if (!isRealOrder) {
-        // ── Cart-only mode: show combined cart summary ──
-        emitLog('info', 'agent', '🛒 FEAST CART-ONLY MODE — showing combined cart summary.');
-        // Restore the first restaurant's cart in Swiggy for convenience
-        const firstOrder = feast.orders[0];
-        if (firstOrder?.restaurant && firstOrder.cartItems.length > 0) {
+    // Target delivery time delay
+    const targetTime = activeSession.intent?.targetDeliveryTimeMin;
+    const maxEta = feast.alignedEta || Math.max(...feast.orders.map(o => o.eta));
+    // Create abort controller for the entire feast execution
+    scheduledOrderAbort = new AbortController();
+    const signal = scheduledOrderAbort.signal;
+    try {
+        if (isRealOrder && targetTime && targetTime > maxEta) {
+            const initialWaitMin = targetTime - maxEta;
+            const waitTimeMs = initialWaitMin * 60 * 1000;
+            emitStateChange('scheduling_order');
+            emitLog('info', 'agent', `⏳ Feast Scheduled: Waiting ${initialWaitMin} min before starting placements (Target delivery in ${targetTime} min, Max ETA is ${maxEta} min).`);
+            emitDomainEvent('order_scheduled', {
+                waitTimeMs,
+                targetTime,
+                eta: maxEta,
+                waitTimeMin: initialWaitMin,
+            });
+            await cancellableSleep(waitTimeMs, signal);
+        }
+        else if (!isRealOrder && targetTime && targetTime > maxEta) {
+            emitLog('info', 'agent', `⏰ Scheduling not available in cart-only mode. Items are already in Swiggy carts — open the app to checkout when you're ready.`);
+        }
+        emitStateChange('placing_order');
+        if (!isRealOrder) {
+            // ── Cart-only mode: show combined cart summary ──
+            emitLog('info', 'agent', '🛒 FEAST CART-ONLY MODE — showing combined cart summary.');
+            // Restore the first restaurant's cart in Swiggy for convenience
+            const firstOrder = feast.orders[0];
+            if (firstOrder?.restaurant && firstOrder.cartItems.length > 0) {
+                try {
+                    await mcpClient.flushFoodCart();
+                    await mcpClient.updateFoodCart(firstOrder.restaurant.id, firstOrder.cartItems, addressId, firstOrder.restaurant.name);
+                    emitLog('info', 'agent', `Restored ${firstOrder.restaurant.name}'s cart in Swiggy app.`);
+                }
+                catch (_) { }
+            }
+            const feastCartReadyData = {
+                orders: feast.orders.map(o => ({
+                    restaurant: o.restaurant?.name || o.restaurantQuery,
+                    restaurantId: o.restaurant?.id || '',
+                    deliveryTime: o.eta,
+                    items: o.capturedCart?.items || [],
+                    itemTotal: o.capturedCart?.itemTotal || 0,
+                    deliveryFee: o.capturedCart?.deliveryFee || 0,
+                    taxes: o.capturedCart?.taxes || 0,
+                    toPay: o.capturedCart?.toPay || 0,
+                    coupon: o.appliedCoupon,
+                    couponDiscount: o.couponDiscount,
+                })),
+                grandTotal: feast.grandTotal,
+            };
+            emitDomainEvent('feast_cart_ready', feastCartReadyData);
+            scheduledOrderAbort = null;
+            emitStateChange('completed');
+            return;
+        }
+        // ── Real order mode: staggered autonomous placement ──
+        emitLog('info', 'agent', `🍽️ FEAST: Placing ${feast.orders.length} orders with ETA-aligned scheduling...`);
+        // Sort by placementDelay ascending (0 delay = place first = longest ETA restaurant)
+        const sortedOrders = [...feast.orders].sort((a, b) => a.placementDelay - b.placementDelay);
+        for (const fOrder of sortedOrders) {
+            const orderLabel = fOrder.restaurant?.name || fOrder.restaurantQuery;
+            // Check if cancelled before processing this restaurant
+            if (signal.aborted)
+                throw new OrderCancelledError();
+            // Wait if needed for ETA alignment
+            if (fOrder.placementDelay > 0) {
+                fOrder.status = 'queued';
+                emitLog('info', 'agent', `⏳ ${orderLabel}: Waiting ${fOrder.placementDelay} min for ETA alignment...`);
+                emitDomainEvent('feast_order_queued', {
+                    restaurant: orderLabel,
+                    delay: fOrder.placementDelay,
+                });
+                await cancellableSleep(fOrder.placementDelay * 60 * 1000, signal);
+            }
+            // Check again before placing order
+            if (signal.aborted)
+                throw new OrderCancelledError();
+            // Place this order
+            fOrder.status = 'placing';
+            emitLog('info', 'mcp', `🚀 ${orderLabel}: Placing order...`);
+            emitDomainEvent('feast_order_placing', { restaurant: orderLabel });
             try {
                 await mcpClient.flushFoodCart();
-                await mcpClient.updateFoodCart(firstOrder.restaurant.id, firstOrder.cartItems, addressId, firstOrder.restaurant.name);
-                emitLog('info', 'agent', `Restored ${firstOrder.restaurant.name}'s cart in Swiggy app.`);
+                await mcpClient.updateFoodCart(fOrder.restaurant.id, fOrder.cartItems, addressId, fOrder.restaurant.name);
+                // Re-apply coupon if one was found
+                if (fOrder.appliedCoupon) {
+                    try {
+                        await mcpClient.applyFoodCoupon(fOrder.appliedCoupon, addressId);
+                    }
+                    catch (_) { }
+                }
+                // Final check before the irreversible place_food_order call
+                if (signal.aborted)
+                    throw new OrderCancelledError();
+                const orderResult = await mcpClient.placeFoodOrder(addressId, fOrder.capturedCart?.paymentMethod);
+                const resultStr = typeof orderResult === 'string' ? orderResult : JSON.stringify(orderResult);
+                const orderIdMatch = resultStr.match(/order\s*(?:id|#|number)[:\s]*([A-Za-z0-9-]+)/i);
+                fOrder.orderId = orderIdMatch ? orderIdMatch[1] : `FEAST-${Date.now()}`;
+                fOrder.status = 'placed';
+                emitLog('info', 'agent', `✅ ${orderLabel}: Order placed! ID: ${fOrder.orderId}`);
+                emitDomainEvent('feast_order_placed', {
+                    restaurant: orderLabel,
+                    orderId: fOrder.orderId,
+                    status: 'placed',
+                });
+                // Save to DB (initial — pre-reconciliation)
+                try {
+                    await db.run(`INSERT INTO orders (order_id, restaurant, restaurant_id, item, amount, delivery_fee, taxes, total, delivery_time, coupon_code, coupon_discount, payment_method, status, eta, source, timestamp)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, fOrder.orderId, fOrder.restaurant?.name || '', fOrder.restaurant?.id || '', fOrder.menuItems.map(mi => `${mi.quantity}x ${mi.name}`).join(', '), fOrder.capturedCart?.itemTotal || 0, fOrder.capturedCart?.deliveryFee || 0, fOrder.capturedCart?.taxes || 0, fOrder.capturedCart?.toPay || 0, fOrder.eta, fOrder.appliedCoupon || null, fOrder.couponDiscount || 0, fOrder.capturedCart?.paymentMethod || 'COD', 'Placed', fOrder.eta, 'mcp', new Date().toISOString());
+                }
+                catch (_) { }
+                // Reconcile: fetch actual order details from Swiggy for real amounts
+                try {
+                    const details = await mcpClient.getFoodOrderDetails(fOrder.orderId);
+                    const detailsStr = typeof details === 'string' ? details : JSON.stringify(details);
+                    const actualTotalMatch = detailsStr.match(/(?:total|amount|to pay|grand total)[:\s]*₹?\s*([\d,.]+)/i);
+                    if (actualTotalMatch) {
+                        const actualTotal = parseFloat(actualTotalMatch[1].replace(',', ''));
+                        if (actualTotal > 0 && actualTotal !== (fOrder.capturedCart?.toPay || 0)) {
+                            await db.run(`UPDATE orders SET total = ?, status = 'Confirmed' WHERE order_id = ?`, actualTotal, fOrder.orderId);
+                            emitLog('info', 'agent', `${orderLabel}: Reconciled — Actual total ₹${actualTotal} (cart showed ₹${fOrder.capturedCart?.toPay || 0})`);
+                        }
+                    }
+                }
+                catch (reconErr) {
+                    emitLog('warn', 'agent', `${orderLabel}: Reconciliation skipped — ${reconErr.message}`);
+                }
             }
-            catch (_) { }
+            catch (err) {
+                // Re-throw cancellation errors so the outer catch handles them
+                if (err instanceof OrderCancelledError)
+                    throw err;
+                fOrder.status = 'failed';
+                emitLog('error', 'agent', `❌ ${orderLabel}: Failed — ${err.message}`);
+                emitDomainEvent('feast_order_placed', {
+                    restaurant: orderLabel,
+                    orderId: null,
+                    status: 'failed',
+                    error: err.message,
+                });
+            }
         }
-        emitDomainEvent('feast_cart_ready', {
+        // Feast complete
+        scheduledOrderAbort = null;
+        emitLog('info', 'agent', `🍽️ FEAST COMPLETE! ${feast.orders.filter(o => o.status === 'placed').length}/${feast.orders.length} orders placed.`);
+        emitDomainEvent('feast_complete', {
             orders: feast.orders.map(o => ({
                 restaurant: o.restaurant?.name || o.restaurantQuery,
-                restaurantId: o.restaurant?.id || '',
-                deliveryTime: o.eta,
-                items: o.capturedCart?.items || [],
-                itemTotal: o.capturedCart?.itemTotal || 0,
-                deliveryFee: o.capturedCart?.deliveryFee || 0,
-                taxes: o.capturedCart?.taxes || 0,
+                orderId: o.orderId,
+                status: o.status,
                 toPay: o.capturedCart?.toPay || 0,
-                coupon: o.appliedCoupon,
-                couponDiscount: o.couponDiscount,
             })),
             grandTotal: feast.grandTotal,
         });
         emitStateChange('completed');
-        return;
     }
-    // ── Real order mode: staggered autonomous placement ──
-    emitLog('info', 'agent', `🍽️ FEAST: Placing ${feast.orders.length} orders with ETA-aligned scheduling...`);
-    // Sort by placementDelay ascending (0 delay = place first = longest ETA restaurant)
-    const sortedOrders = [...feast.orders].sort((a, b) => a.placementDelay - b.placementDelay);
-    for (const fOrder of sortedOrders) {
-        const orderLabel = fOrder.restaurant?.name || fOrder.restaurantQuery;
-        // Wait if needed for ETA alignment
-        if (fOrder.placementDelay > 0) {
-            fOrder.status = 'queued';
-            emitLog('info', 'agent', `⏳ ${orderLabel}: Waiting ${fOrder.placementDelay} min for ETA alignment...`);
-            emitDomainEvent('feast_order_queued', {
-                restaurant: orderLabel,
-                delay: fOrder.placementDelay,
+    catch (err) {
+        if (err instanceof OrderCancelledError) {
+            // ── Cancellation by user ──
+            scheduledOrderAbort = null;
+            const placedCount = feast.orders.filter(o => o.status === 'placed').length;
+            if (placedCount > 0) {
+                emitLog('info', 'agent', `🚫 Feast CANCELLED by user. ${placedCount} order(s) were already placed on Swiggy (cannot be cancelled via MCP). Remaining orders aborted.`);
+            }
+            else {
+                emitLog('info', 'agent', '🚫 Feast CANCELLED by user. No orders were placed.');
+            }
+            emitDomainEvent('order_cancelled', {
+                reason: 'User cancelled scheduled feast order.',
+                ordersPlaced: placedCount,
+                ordersAborted: feast.orders.filter(o => o.status !== 'placed').length,
             });
-            await new Promise(r => setTimeout(r, fOrder.placementDelay * 60 * 1000));
-        }
-        // Place this order
-        fOrder.status = 'placing';
-        emitLog('info', 'mcp', `🚀 ${orderLabel}: Placing order...`);
-        emitDomainEvent('feast_order_placing', { restaurant: orderLabel });
-        try {
-            await mcpClient.flushFoodCart();
-            await mcpClient.updateFoodCart(fOrder.restaurant.id, fOrder.cartItems, addressId, fOrder.restaurant.name);
-            // Re-apply coupon if one was found
-            if (fOrder.appliedCoupon) {
+            activeSession.state = 'idle';
+            emitStateChange('idle');
+            emitLegacySession();
+            // Flush the Swiggy cart
+            if (mcpClient.useMCP && mcpClient.connected) {
                 try {
-                    await mcpClient.applyFoodCoupon(fOrder.appliedCoupon, addressId);
+                    await mcpClient.flushFoodCart();
                 }
                 catch (_) { }
             }
-            const orderResult = await mcpClient.placeFoodOrder(addressId, fOrder.capturedCart?.paymentMethod);
-            const resultStr = typeof orderResult === 'string' ? orderResult : JSON.stringify(orderResult);
-            const orderIdMatch = resultStr.match(/order\s*(?:id|#|number)[:\s]*([A-Za-z0-9-]+)/i);
-            fOrder.orderId = orderIdMatch ? orderIdMatch[1] : `FEAST-${Date.now()}`;
-            fOrder.status = 'placed';
-            emitLog('info', 'agent', `✅ ${orderLabel}: Order placed! ID: ${fOrder.orderId}`);
-            emitDomainEvent('feast_order_placed', {
-                restaurant: orderLabel,
-                orderId: fOrder.orderId,
-                status: 'placed',
-            });
-            // Save to DB
-            try {
-                await db.run(`INSERT INTO orders (order_id, restaurant, restaurant_id, item, amount, delivery_fee, taxes, total, delivery_time, coupon_code, coupon_discount, payment_method, status, eta, source, timestamp)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, fOrder.orderId, fOrder.restaurant?.name || '', fOrder.restaurant?.id || '', fOrder.menuItems.map(mi => `${mi.quantity}x ${mi.name}`).join(', '), fOrder.capturedCart?.itemTotal || 0, fOrder.capturedCart?.deliveryFee || 0, fOrder.capturedCart?.taxes || 0, fOrder.capturedCart?.toPay || 0, fOrder.eta, fOrder.appliedCoupon || null, fOrder.couponDiscount || 0, fOrder.capturedCart?.paymentMethod || 'COD', 'Placed', fOrder.eta, 'mcp', new Date().toISOString());
-            }
-            catch (_) { }
+            return;
         }
-        catch (err) {
-            fOrder.status = 'failed';
-            emitLog('error', 'agent', `❌ ${orderLabel}: Failed — ${err.message}`);
-            emitDomainEvent('feast_order_placed', {
-                restaurant: orderLabel,
-                orderId: null,
-                status: 'failed',
-                error: err.message,
-            });
-        }
+        // Non-cancellation error
+        activeSession.state = 'error';
+        activeSession.error = err.message;
+        emitStateChange('error');
+        emitLog('error', 'agent', `Feast execution failed: ${err.message}`);
+        emitDomainEvent('pipeline_error', { error: err.message });
+        emitLegacySession();
     }
-    // Feast complete
-    emitLog('info', 'agent', `🍽️ FEAST COMPLETE! ${feast.orders.filter(o => o.status === 'placed').length}/${feast.orders.length} orders placed.`);
-    emitDomainEvent('feast_complete', {
-        orders: feast.orders.map(o => ({
-            restaurant: o.restaurant?.name || o.restaurantQuery,
-            orderId: o.orderId,
-            status: o.status,
-            toPay: o.capturedCart?.toPay || 0,
-        })),
-        grandTotal: feast.grandTotal,
-    });
-    emitStateChange('completed');
 }
 // ─── Pipeline: MCP-based ordering flow ────────────────────────────────────────
 async function runMCPPipeline(message) {
@@ -1485,20 +1701,23 @@ async function executeOrderAfterAP2() {
     // Only schedule a wait if real orders are enabled — in cart-only mode,
     // items are already in the Swiggy cart from the pipeline, so waiting is pointless.
     const isRealOrder = getEnableRealOrder();
-    if (isRealOrder && targetTime && targetTime > eta) {
-        const waitTimeMin = targetTime - eta;
-        const waitTimeMs = waitTimeMin * 60 * 1000;
-        emitStateChange('scheduling_order');
-        emitLog('info', 'agent', `Order scheduled. Waiting ${waitTimeMin} min to place order (Target delivery in ${targetTime} min, Restaurant ETA is ${eta} min).`);
-        emitDomainEvent('order_scheduled', { waitTimeMs, targetTime, eta, waitTimeMin });
-        await new Promise(resolve => setTimeout(resolve, waitTimeMs));
-    }
-    else if (!isRealOrder && targetTime && targetTime > eta) {
-        emitLog('info', 'agent', `⏰ Scheduling not available in cart-only mode. Items are already in your Swiggy cart — open the app to checkout when you're ready.`);
-    }
-    emitStateChange('placing_order');
-    emitLog('info', 'agent', 'Placing order...');
     try {
+        if (isRealOrder && targetTime && targetTime > eta) {
+            const waitTimeMin = targetTime - eta;
+            const waitTimeMs = waitTimeMin * 60 * 1000;
+            scheduledOrderAbort = new AbortController();
+            const signal = scheduledOrderAbort.signal;
+            emitStateChange('scheduling_order');
+            emitLog('info', 'agent', `Order scheduled. Waiting ${waitTimeMin} min to place order (Target delivery in ${targetTime} min, Restaurant ETA is ${eta} min).`);
+            emitDomainEvent('order_scheduled', { waitTimeMs, targetTime, eta, waitTimeMin });
+            await cancellableSleep(waitTimeMs, signal);
+            scheduledOrderAbort = null;
+        }
+        else if (!isRealOrder && targetTime && targetTime > eta) {
+            emitLog('info', 'agent', `⏰ Scheduling not available in cart-only mode. Items are already in your Swiggy cart — open the app to checkout when you're ready.`);
+        }
+        emitStateChange('placing_order');
+        emitLog('info', 'agent', 'Placing order...');
         if (mcpClient.useMCP && mcpClient.connected) {
             const addressId = activeSession.addressId;
             if (!addressId)
@@ -1626,12 +1845,48 @@ async function executeOrderAfterAP2() {
                 new Date().toISOString(),
             ]);
             emitLog('info', 'agent', 'Order saved to local database.');
+            // Reconcile: fetch actual order details from Swiggy for real amounts
+            if (mcpClient.useMCP && activeSession.orderId) {
+                try {
+                    const details = await mcpClient.getFoodOrderDetails(activeSession.orderId);
+                    const detailsStr = typeof details === 'string' ? details : JSON.stringify(details);
+                    const actualTotalMatch = detailsStr.match(/(?:total|amount|to pay|grand total)[:\s]*₹?\s*([\d,.]+)/i);
+                    if (actualTotalMatch) {
+                        const actualTotal = parseFloat(actualTotalMatch[1].replace(',', ''));
+                        if (actualTotal > 0 && actualTotal !== activeSession.orderTotal) {
+                            await db.run(`UPDATE orders SET total = ?, status = 'Confirmed' WHERE order_id = ?`, actualTotal, activeSession.orderId);
+                            emitLog('info', 'agent', `Reconciled — Actual total ₹${actualTotal} (cart showed ₹${activeSession.orderTotal})`);
+                            activeSession.orderTotal = actualTotal;
+                        }
+                    }
+                }
+                catch (reconErr) {
+                    emitLog('warn', 'agent', `Reconciliation skipped — ${reconErr.message}`);
+                }
+            }
         }
         emitStateChange('completed');
         emitLog('info', 'agent', `Order complete! Track on your Swiggy app. ETA: ${activeSession.orderEta} min.`);
         emitLegacySession();
     }
     catch (err) {
+        if (err instanceof OrderCancelledError) {
+            // ── Cancellation by user ──
+            scheduledOrderAbort = null;
+            emitLog('info', 'agent', '🚫 Scheduled order CANCELLED by user before placement.');
+            emitDomainEvent('order_cancelled', { reason: 'User cancelled scheduled order before placement.' });
+            activeSession.state = 'idle';
+            emitStateChange('idle');
+            emitLegacySession();
+            // Flush the Swiggy cart
+            if (mcpClient.useMCP && mcpClient.connected) {
+                try {
+                    await mcpClient.flushFoodCart();
+                }
+                catch (_) { }
+            }
+            return;
+        }
         activeSession.state = 'error';
         activeSession.error = err.message;
         emitStateChange('error');
@@ -1647,6 +1902,22 @@ async function executeOrderAfterAP2() {
     }
 }
 // ─── Routes ───────────────────────────────────────────────────────────────────
+// MCP Connect
+app.post('/api/mcp/connect', async (req, res) => {
+    const { token, refreshToken } = req.body;
+    if (!token)
+        return res.status(400).json({ error: 'Token required' });
+    try {
+        mcpClient.oauthManager.setToken(token, refreshToken);
+        mcpInstamartClient.oauthManager.setToken(token, refreshToken);
+        await mcpClient.connect();
+        await mcpInstamartClient.connect();
+        res.json({ success: true, message: 'MCP connected' });
+    }
+    catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
 // SSE Stream
 app.get('/api/agent-stream', (req, res) => {
     res.writeHead(200, {
@@ -1663,12 +1934,34 @@ app.get('/api/agent-stream', (req, res) => {
 });
 // Chat: start the agent pipeline
 app.post('/api/chat', async (req, res) => {
-    const { message } = req.body;
+    const { message, domain } = req.body;
     if (!message)
         return res.status(400).json({ error: 'Message is required' });
     // Immediately respond — pipeline runs asynchronously
     res.json({ message: 'Agent workflow started.' });
-    // Choose pipeline based on mode
+    // Instamart Flow
+    if (domain === 'instamart') {
+        if (mcpInstamartClient.useMCP && mcpInstamartClient.connected) {
+            (0, instamartPipeline_1.runInstamartPipeline)(message, {
+                mcpClient: mcpInstamartClient,
+                db,
+                emitLog,
+                emitStateChange,
+                emitDomainEvent,
+                getRealAddress: () => resolveAddressForPrompt(mcpInstamartClient, message),
+                cancellableSleep,
+                scheduledOrderAbort
+            }).catch(err => {
+                console.error('[Instamart Pipeline] Unhandled error:', err);
+            });
+        }
+        else {
+            emitLog('error', 'system', 'Instamart requires MCP to be connected.');
+            emitStateChange('error');
+        }
+        return;
+    }
+    // Food Flow
     if (mcpClient.useMCP && mcpClient.connected) {
         // Check for Feast (multi-restaurant) intent first
         const feastOrders = parseFeastIntent(message);
@@ -1692,15 +1985,34 @@ app.post('/api/chat', async (req, res) => {
 });
 // AP2 Authorization
 app.post('/api/ap2-authorize', async (req, res) => {
-    const { approve } = req.body;
+    const { approve, imData } = req.body;
     if (activeSession.state !== 'requesting_ap2') {
         return res.status(400).json({ error: 'No active AP2 request' });
     }
     if (approve) {
         res.json({ success: true, message: 'AP2 Authorization Granted.' });
         emitLog('info', 'ap2', 'Authorization GRANTED by user.');
-        // Route to feast or single-order execution
-        if (activeSession.feast?.enabled) {
+        // Route to Instamart, feast, or single-order execution
+        if (imData) {
+            scheduledOrderAbort = new AbortController();
+            (0, instamartPipeline_1.executeInstamartOrderAfterAP2)({
+                mcpClient: mcpInstamartClient,
+                db,
+                emitLog,
+                emitStateChange,
+                emitDomainEvent,
+                getRealAddress: async () => {
+                    const addrs = await mcpInstamartClient.getAddresses();
+                    return getRealAddress(activeSession.addressId, addrs) || addrs[0];
+                },
+                cancellableSleep,
+                scheduledOrderAbort,
+                enableRealOrder: getEnableRealInstamartOrder()
+            }, imData).catch(err => {
+                console.error('[Instamart AP2] Post-approval error:', err);
+            });
+        }
+        else if (activeSession.feast?.enabled) {
             executeFeastAfterAP2().catch(err => {
                 console.error('[Feast AP2] Post-approval error:', err);
             });
@@ -1729,6 +2041,15 @@ app.post('/api/ap2-authorize', async (req, res) => {
             catch (_) { }
         }
     }
+});
+// Cancel Scheduled Order (before place_food_order is called)
+app.post('/api/cancel-scheduled-order', (req, res) => {
+    if (!scheduledOrderAbort) {
+        return res.status(400).json({ error: 'No scheduled order to cancel.' });
+    }
+    scheduledOrderAbort.abort();
+    scheduledOrderAbort = null;
+    res.json({ success: true, message: 'Scheduled order cancelled.' });
 });
 // Order History
 app.get('/api/orders', async (req, res) => {
@@ -2126,6 +2447,9 @@ async function start() {
             console.log('[Startup] No Swiggy token found. Visit /api/auth/login to authenticate.');
             console.log('[Startup] MealOS will run in mock mode until you log in.');
         }
+        if (mcpInstamartClient.oauthManager.isAuthenticated) {
+            await mcpInstamartClient.connect();
+        }
     }
     else {
         console.log('[Startup] MCP disabled (USE_MCP=false). Using REST fallback.');
@@ -2134,7 +2458,8 @@ async function start() {
         console.log(`Backend server running on http://localhost:${PORT}`);
         console.log(`Mode: ${mcpClient.mode} | MCP Connected: ${mcpClient.connected}`);
         console.log(`Auth: ${mcpClient.oauthManager.isAuthenticated ? 'Authenticated' : 'Not authenticated'}`);
-        console.log(`Real Orders: ${getEnableRealOrder() ? '✅ ENABLED' : '🛒 CART-ONLY (set ENABLE_REAL_ORDER=true to place real orders)'}`);
+        console.log(`Food Orders: ${getEnableRealOrder() ? '✅ ENABLED' : '🛒 CART-ONLY (set ENABLE_REAL_ORDER=true to place real orders)'}`);
+        console.log(`Instamart Orders: ${getEnableRealInstamartOrder() ? '✅ ENABLED' : '🛒 CART-ONLY (set ENABLE_REAL_INSTAMART_ORDER=true to place real orders)'}`);
     });
 }
 start();

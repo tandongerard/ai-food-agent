@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   MapPin, Search, UtensilsCrossed, ShoppingCart, Ticket,
-  CreditCard, Navigation, CheckCircle2, Loader2, AlertCircle, Clock, Star
+  CreditCard, Navigation, CheckCircle2, Loader2, AlertCircle, Clock, Star, XCircle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -38,6 +38,7 @@ interface AgentTimelineProps {
   addressLabel?: string | null;
   cartTotal: number | null;
   scheduleInfo?: { waitTimeMin: number; targetTime: number; eta: number } | null;
+  onCancelScheduled?: () => void;
   onRequestAP2?: () => void;
 }
 
@@ -71,6 +72,7 @@ const AgentTimeline: React.FC<AgentTimelineProps> = ({
   addressLabel,
   cartTotal,
   scheduleInfo,
+  onCancelScheduled,
 }) => {
   const currentIdx = STATE_ORDER.indexOf(currentState);
 
@@ -259,6 +261,15 @@ const AgentTimeline: React.FC<AgentTimelineProps> = ({
                       <p className="text-xs text-swiggy/70 mt-1 leading-relaxed">
                         To hit your {scheduleInfo.targetTime} min delivery target, we'll auto-place the order when the restaurant's ETA ({scheduleInfo.eta} min) aligns.
                       </p>
+                      {onCancelScheduled && (
+                        <button
+                          onClick={onCancelScheduled}
+                          className="mt-3 flex items-center gap-2 px-4 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-semibold hover:bg-red-500/20 hover:border-red-500/50 transition-all duration-200"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          Cancel Scheduled Order
+                        </button>
+                      )}
                     </motion.div>
                   )}
                 </div>
