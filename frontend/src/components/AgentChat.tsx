@@ -282,18 +282,13 @@ const AgentChat: React.FC<AgentChatProps> = ({ orderId, isVisible }) => {
 
                       {/* Bubble */}
                       <div
+                        className={isUser ? "user-bubble" : "agent-bubble"}
                         style={{
                           maxWidth: '85%',
                           padding: '10px 14px',
                           borderRadius: 'var(--radius-lg)',
                           borderBottomRightRadius: isUser ? 4 : undefined,
                           borderBottomLeftRadius: !isUser ? 4 : undefined,
-                          background: isUser
-                            ? '#fc8019'
-                            : 'rgba(255,255,255,0.05)',
-                          border: isUser
-                            ? 'none'
-                            : '1px solid var(--border-subtle)',
                           color: isUser ? '#ffffff' : 'var(--text-primary)',
                           fontSize: '0.825rem',
                           lineHeight: 1.5,

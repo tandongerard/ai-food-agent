@@ -53,7 +53,12 @@ async function initDb() {
       eta INTEGER,
       source TEXT DEFAULT 'mcp',
       timestamp TEXT
-    )
+    );
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );
   `);
 
   // Migrate: add missing columns if upgrading from old schema
@@ -539,6 +544,97 @@ function parseIntent(message: string): AgentSession['intent'] {
   };
 }
 
+// ─── Vegetarian Constraints Helper ───────────────────────────────────────────
+
+/**
+ * Helper to fetch directives from settings db
+ */
+async function getAgentDirectives(): Promise<string> {
+  try {
+    const row = await db.get('SELECT value FROM settings WHERE key = ?', ['directives']);
+    return row?.value || '';
+  } catch (e) {
+    console.error('[Directives] Error fetching settings:', e);
+    return '';
+  }
+}
+
+/**
+ * Check if the directives require vegetarian-only ordering.
+ */
+function isVegDirectiveActive(directives: string): boolean {
+  return /\b(?:strictly?\s*veg(?:etarian)?|veg(?:etarian)?\s*only|strictly?\s*vegetarian)\b/i.test(directives);
+}
+
+/**
+ * Validates the user's prompt (message) against vegetarian constraints if active.
+ * Throws an Error if a violation is found.
+ */
+function validatePromptForVeg(message: string, directives: string) {
+  if (!isVegDirectiveActive(directives)) return;
+
+  const nonVegKeywords = [
+    'chicken', 'mutton', 'beef', 'pork', 'bacon', 'fish', 'prawn', 'prawns', 'shrimp', 'shrimps', 
+    'egg', 'eggs', 'meat', 'non-veg', 'nonveg', 'lobster', 'crab', 'crabs', 'seafood', 'pepperoni', 
+    'salami', 'sausage', 'sausages', 'duck', 'turkey', 'ham', 'lamb', 'kebab', 'wings', 'steak', 
+    'ribs', 'chorizo', 'meatballs'
+  ];
+
+  const messageLower = message.toLowerCase();
+  for (const kw of nonVegKeywords) {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`\\b${escaped}\\b`, 'i');
+    if (regex.test(messageLower)) {
+      const errMsg = `Order blocked: Your agent directives specify "strictly vegetarian", but your prompt contains "${kw}".`;
+      throw new Error(errMsg);
+    }
+  }
+}
+
+/**
+ * Validates if a restaurant menu contains non-vegetarian items if veg directives are active.
+ * Throws an Error if a violation is found.
+ */
+function validateRestaurantForVeg(restaurantName: string, menuStr: string, directives: string) {
+  if (!isVegDirectiveActive(directives)) return;
+
+  const nonVegKeywords = [
+    'chicken', 'mutton', 'beef', 'pork', 'bacon', 'fish', 'prawn', 'prawns', 'shrimp', 'shrimps', 
+    'egg', 'eggs', 'meat', 'non-veg', 'nonveg', 'lobster', 'crab', 'crabs', 'seafood', 'pepperoni', 
+    'salami', 'sausage', 'sausages', 'duck', 'turkey', 'ham', 'lamb', 'kebab', 'wings', 'steak', 
+    'ribs', 'chorizo'
+  ];
+
+  const lines = menuStr.split('\n');
+  for (const line of lines) {
+    const itemMatch = line.match(/^(.+?)\s*[—–]\s*₹([\d,.]+).*?\(ID:\s*([^)]+)\)/);
+    if (itemMatch) {
+      const itemNameLower = itemMatch[1].toLowerCase();
+      for (const kw of nonVegKeywords) {
+        const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(`\\b${escaped}\\b`, 'i');
+        if (regex.test(itemNameLower)) {
+          if (itemNameLower.includes('eggless') && kw === 'egg') continue;
+          if (itemNameLower.includes('egg-less') && kw === 'egg') continue;
+          if (itemNameLower.includes('veg chicken') && kw === 'chicken') continue;
+          if (itemNameLower.includes('vegetarian chicken') && kw === 'chicken') continue;
+          
+          const errMsg = `Order blocked: "${restaurantName}" is a non-vegetarian restaurant (found "${itemMatch[1]}" on the menu), which violates your "strictly vegetarian" directive.`;
+          throw new Error(errMsg);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Check if the directives require only 4+ rated restaurants.
+ */
+function is4PlusRatingDirectiveActive(directives: string): boolean {
+  return /\b(?:4\+?\s*(?:star|rating)|rating\s*(?:of\s*)?4\+?|four\s*star)\b/i.test(directives);
+}
+
+
 // ─── Feast Intent Parser ──────────────────────────────────────────────────────
 
 function parseFeastIntent(message: string): FeastOrder[] | null {
@@ -683,6 +779,19 @@ async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
     restaurants: feastOrders.map(o => o.restaurantQuery),
   });
 
+  // Fetch directives & check veg constraints on prompt
+  const directives = await getAgentDirectives();
+  try {
+    validatePromptForVeg(message, directives);
+  } catch (err: any) {
+    emitLog('error', 'agent', err.message);
+    emitStateChange('error');
+    activeSession.state = 'error';
+    activeSession.error = err.message;
+    emitDomainEvent('pipeline_error', { error: err.message });
+    throw err;
+  }
+
   // Parse basic intent for address/budget
   const intent = parseIntent(message)!;
   activeSession.intent = intent;
@@ -736,19 +845,63 @@ async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
       // 2a. Search restaurant
       const allRestaurants = await mcpClient.searchRestaurants(address.id, fOrder.restaurantQuery);
       const openRestaurants = allRestaurants.filter((r: any) => r.isOpen !== false);
-      if (openRestaurants.length === 0) throw new Error(`${orderLabel}: No open restaurants found for "${fOrder.restaurantQuery}".`);
+
+      let candidateRestaurants = openRestaurants;
+      if (is4PlusRatingDirectiveActive(directives)) {
+        const fourPlus = openRestaurants.filter((r: any) => (r.rating || 0) >= 4.0);
+        if (fourPlus.length > 0) {
+          candidateRestaurants = fourPlus;
+          emitLog('info', 'agent', `${orderLabel}: Filtered for restaurants with 4+ rating (retained ${fourPlus.length} of ${openRestaurants.length}).`);
+        } else {
+          emitLog('warn', 'agent', `${orderLabel}: "4+ rating" directive is active but no restaurant has rating >= 4.0. Falling back.`);
+        }
+      }
+
+      if (candidateRestaurants.length === 0) throw new Error(`${orderLabel}: No open restaurants found for "${fOrder.restaurantQuery}".`);
 
       const targetName = fOrder.restaurantQuery.toLowerCase();
-      let selectedRestaurant = openRestaurants.find((r: any) => r.name.toLowerCase().includes(targetName));
-      if (!selectedRestaurant) {
+      
+      // Step A: Find matches in the UNFILTERED list (openRestaurants)
+      let unfilteredExact = openRestaurants.find((r: any) => r.name.toLowerCase().includes(targetName));
+      let unfilteredMatches: any[] = [];
+      
+      if (!unfilteredExact) {
         const searchWords = targetName.replace(/\b(biryani|biriyani|foods|restaurant|hotel|the)\b/g, '').trim().split(/\s+/).filter((w: string) => w.length > 2);
         if (searchWords.length > 0) {
           const uniqueWords = searchWords.filter((w: string) => w.length > 4);
-          if (uniqueWords.length > 0) selectedRestaurant = openRestaurants.find((r: any) => uniqueWords.some((w: string) => r.name.toLowerCase().includes(w)));
-          if (!selectedRestaurant) selectedRestaurant = openRestaurants.find((r: any) => searchWords.every((w: string) => r.name.toLowerCase().includes(w)));
+          if (uniqueWords.length > 0) {
+            unfilteredMatches = openRestaurants.filter((r: any) => uniqueWords.some((w: string) => r.name.toLowerCase().includes(w)));
+          }
+          if (unfilteredMatches.length === 0) {
+            unfilteredMatches = openRestaurants.filter((r: any) => searchWords.every((w: string) => r.name.toLowerCase().includes(w)));
+          }
+        }
+      } else {
+        unfilteredMatches = [unfilteredExact];
+      }
+
+      // Step B: Filter unfiltered matches against candidateRestaurants
+      const candidateMatches = unfilteredMatches.filter((r: any) => 
+        candidateRestaurants.some((c: any) => c.id === r.id)
+      );
+
+      let selectedRestaurant = null;
+      if (candidateMatches.length > 0) {
+        selectedRestaurant = candidateMatches[0];
+      } else if (unfilteredMatches.length > 0) {
+        // Matches exist in openRestaurants but none passed rating constraint
+        if (is4PlusRatingDirectiveActive(directives)) {
+          const bestUnfiltered = unfilteredExact || unfilteredMatches.sort((a, b) => (b.rating || 0) - (a.rating || 0))[0];
+          const errMsg = `Order blocked: "${bestUnfiltered.name}" has a rating of ${bestUnfiltered.rating}★, which violates your directive to always look for 4+ rating.`;
+          emitLog('error', 'agent', errMsg);
+          emitStateChange('error');
+          throw new Error(errMsg);
         }
       }
-      if (!selectedRestaurant) selectedRestaurant = openRestaurants[0];
+
+      if (!selectedRestaurant) {
+        selectedRestaurant = candidateRestaurants[0];
+      }
       
       fOrder.restaurant = selectedRestaurant;
       fOrder.eta = selectedRestaurant.deliveryTime || 30;
@@ -759,6 +912,9 @@ async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
       emitLog('info', 'mcp', `${orderLabel}: Fetching menu...`);
       const fullMenu = await mcpClient.getRestaurantMenu(selectedRestaurant.id, address.id);
       const fullMenuStr = typeof fullMenu === 'string' ? fullMenu : JSON.stringify(fullMenu);
+
+      // Validate restaurant menu against vegetarian constraints
+      validateRestaurantForVeg(selectedRestaurant.name, fullMenuStr, directives);
 
       // Reuse parseMenuString from the existing pipeline
       const parseMenuString = (menuStr: string, query: string) => {
@@ -1231,6 +1387,19 @@ async function runMCPPipeline(message: string) {
   emitStateChange('analyzing');
   emitLog('info', 'agent', `Processing request: "${message}"`);
 
+  // Fetch directives & check veg constraints on prompt
+  const directives = await getAgentDirectives();
+  try {
+    validatePromptForVeg(message, directives);
+  } catch (err: any) {
+    emitLog('error', 'agent', err.message);
+    emitStateChange('error');
+    activeSession.state = 'error';
+    activeSession.error = err.message;
+    emitDomainEvent('pipeline_error', { error: err.message });
+    throw err;
+  }
+
   // 1. Parse Intent
   const intent = parseIntent(message)!;
   activeSession.intent = intent;
@@ -1325,87 +1494,115 @@ async function runMCPPipeline(message: string) {
 
     // Filter for OPEN restaurants only
     const openRestaurants = allRestaurants.filter(r => r.isOpen !== false);
-    activeSession.restaurants = openRestaurants;
 
-    if (openRestaurants.length === 0) {
+    // Apply 4+ rating constraint if active
+    let candidateRestaurants = openRestaurants;
+    if (is4PlusRatingDirectiveActive(directives)) {
+      const fourPlus = openRestaurants.filter(r => (r.rating || 0) >= 4.0);
+      if (fourPlus.length > 0) {
+        candidateRestaurants = fourPlus;
+        emitLog('info', 'agent', `Applied directive constraint: Filtering for restaurants with 4+ rating (retained ${fourPlus.length} of ${openRestaurants.length} restaurants).`);
+      } else {
+        emitLog('warn', 'agent', `Directive "Always look for 4+ rating" is active, but no restaurants near your address have a rating of 4.0 or above. Falling back to all open restaurants.`);
+      }
+    }
+    activeSession.restaurants = candidateRestaurants;
+
+    if (candidateRestaurants.length === 0) {
       throw new Error(`No open restaurants found for "${intent.query}". Try a different search.`);
     }
 
-    emitLog('info', 'mcp', `Found ${openRestaurants.length} open restaurant(s).`);
+    emitLog('info', 'mcp', `Found ${candidateRestaurants.length} open restaurant(s).`);
 
     // Pick the best restaurant — prefer exact name match, then highest rating
-    let selectedRestaurant = openRestaurants[0];
+    let selectedRestaurant = candidateRestaurants[0];
     
     if (intent.specificRestaurant) {
       const targetName = intent.specificRestaurant.toLowerCase();
-      // Try exact substring match first
-      let exact = openRestaurants.find(r => r.name.toLowerCase().includes(targetName));
       
-      // Fallback to fuzzy match (ignoring generic words like 'biryani')
-      if (!exact) {
+      // Step A: Find matches in the UNFILTERED list (openRestaurants)
+      let unfilteredExact = openRestaurants.find(r => r.name.toLowerCase().includes(targetName));
+      let unfilteredMatches: any[] = [];
+      
+      if (!unfilteredExact) {
         const searchWords = targetName
           .replace(/\b(biryani|biriyani|briyani|foods|restaurant|hotel|the)\b/g, '')
           .trim().split(/\s+/).filter(w => w.length > 2);
           
         if (searchWords.length > 0) {
-          let matches: any[] = [];
-          
-          // If we have long unique words (length > 4), match ANY of them
           const uniqueWords = searchWords.filter(w => w.length > 4);
           if (uniqueWords.length > 0) {
-            matches = openRestaurants.filter(r => {
+            unfilteredMatches = openRestaurants.filter(r => {
               const name = r.name.toLowerCase();
               return uniqueWords.some(w => name.includes(w));
             });
           }
-          
-          // Fallback to requiring every word if unique words didn't match
-          if (matches.length === 0) {
-            matches = openRestaurants.filter(r => {
+          if (unfilteredMatches.length === 0) {
+            unfilteredMatches = openRestaurants.filter(r => {
               const name = r.name.toLowerCase();
               return searchWords.every(w => name.includes(w));
             });
           }
+        }
+      } else {
+        unfilteredMatches = [unfilteredExact];
+      }
+
+      // Step B: Filter unfiltered matches against candidateRestaurants
+      const candidateMatches = unfilteredMatches.filter(r => 
+        candidateRestaurants.some(c => c.id === r.id)
+      );
+
+      let exact = null;
+      if (candidateMatches.length > 0) {
+        // If there are multiple matches in candidate list, ask user or resolve
+        if (candidateMatches.length === 1) {
+          exact = candidateMatches[0];
+        } else {
+          emitStateChange('resolving_restaurant');
+          emitLog('info', 'agent', `Found ${candidateMatches.length} matches for "${intent.specificRestaurant}". Waiting for user selection...`);
+          emitDomainEvent('multiple_restaurants_found', { restaurants: candidateMatches });
           
-          if (matches.length === 1) {
-            exact = matches[0];
-          } else if (matches.length > 1) {
-            emitStateChange('resolving_restaurant');
-            emitLog('info', 'agent', `Found ${matches.length} matches for "${intent.specificRestaurant}". Waiting for user selection...`);
-            emitDomainEvent('multiple_restaurants_found', { restaurants: matches });
-            
-            exact = await new Promise<any>((resolve) => {
-              restaurantResolve = (r: any) => resolve(r);
-              setTimeout(() => {
-                if (restaurantResolve) {
-                  emitLog('warn', 'agent', 'Restaurant selection timed out. Picking highest rated match.');
-                  restaurantResolve = null;
-                  matches.sort((a, b) => (b.rating || 0) - (a.rating || 0));
-                  resolve(matches[0]);
-                }
-              }, 60000);
-            });
-            emitStateChange('searching_restaurants'); // Return to active state
-          }
+          exact = await new Promise<any>((resolve) => {
+            restaurantResolve = (r: any) => resolve(r);
+            setTimeout(() => {
+              if (restaurantResolve) {
+                emitLog('warn', 'agent', 'Restaurant selection timed out. Picking highest rated match.');
+                restaurantResolve = null;
+                candidateMatches.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+                resolve(candidateMatches[0]);
+              }
+            }, 60000);
+          });
+          emitStateChange('searching_restaurants'); // Return to active state
+        }
+      } else if (unfilteredMatches.length > 0) {
+        // Matches exist in openRestaurants but none passed rating constraint
+        if (is4PlusRatingDirectiveActive(directives)) {
+          const bestUnfiltered = unfilteredExact || unfilteredMatches.sort((a, b) => (b.rating || 0) - (a.rating || 0))[0];
+          const errMsg = `Order blocked: "${bestUnfiltered.name}" has a rating of ${bestUnfiltered.rating}★, which violates your directive to always look for 4+ rating.`;
+          emitLog('error', 'agent', errMsg);
+          emitStateChange('error');
+          throw new Error(errMsg);
         }
       }
 
       if (exact) {
         selectedRestaurant = exact;
       } else {
-        const topNames = openRestaurants.slice(0, 3).map(r => r.name).join(', ');
+        const topNames = candidateRestaurants.slice(0, 3).map(r => r.name).join(', ');
         throw new Error(`Could not find "${intent.specificRestaurant}" in the search results for your address. It might be closed or unserviceable right now. Swiggy suggested: ${topNames}.`);
       }
     } else {
       // No specific restaurant requested: sort purely by rating descending
-      openRestaurants.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+      candidateRestaurants.sort((a, b) => (b.rating || 0) - (a.rating || 0));
       
       // If there are restaurants with rating > 4.0, prefer those over ads with lower ratings
-      const topRated = openRestaurants.filter(r => (r.rating || 0) >= 4.0);
+      const topRated = candidateRestaurants.filter(r => (r.rating || 0) >= 4.0);
       if (topRated.length > 0) {
         selectedRestaurant = topRated[0];
       } else {
-        selectedRestaurant = openRestaurants[0];
+        selectedRestaurant = candidateRestaurants[0];
       }
     }
 
@@ -1433,6 +1630,9 @@ async function runMCPPipeline(message: string) {
     emitLog('info', 'mcp', `Fetching full menu for ${selectedRestaurant.name}...`);
     const fullMenu = await mcpClient.getRestaurantMenu(selectedRestaurant.id, address.id);
     const fullMenuStr = typeof fullMenu === 'string' ? fullMenu : JSON.stringify(fullMenu);
+
+    // Validate restaurant menu against vegetarian constraints
+    validateRestaurantForVeg(selectedRestaurant.name, fullMenuStr, directives);
 
     const parseMenuString = (menuStr: string, query: string) => {
       const lines = menuStr.split('\n');
@@ -1569,7 +1769,17 @@ async function runMCPPipeline(message: string) {
     }
     emitDomainEvent('cart_updated', { raw: cartResult });
 
-    // 6. Apply Coupons
+    // 6. Fetch pre-coupon cart data for baseline totals
+    let preCouponCartStr = '';
+    try {
+      const preCouponCart = await mcpClient.getFoodCart(address.id, selectedRestaurant.name);
+      preCouponCartStr = typeof preCouponCart === 'string' ? preCouponCart : JSON.stringify(preCouponCart);
+      console.log('[DEBUG] pre-coupon cart:', preCouponCartStr.substring(0, 500));
+    } catch (e) {
+      console.log('[DEBUG] pre-coupon cart fetch failed:', e);
+    }
+
+    // 6b. Apply Coupons
     emitStateChange('applying_coupons');
     emitLog('info', 'mcp', 'Fetching available coupons...');
 
@@ -1657,6 +1867,19 @@ async function runMCPPipeline(message: string) {
             if (savedMatch) {
               activeSession.couponDiscount = parseFloat(savedMatch[1].replace(',', ''));
             }
+            // Fallback: extract discount from coupon's own description/title
+            if (!activeSession.couponDiscount && bestCoupon.discount) {
+              const descMatch = bestCoupon.discount.match(/₹\s*([\d,.]+)/i);
+              if (descMatch) {
+                activeSession.couponDiscount = parseFloat(descMatch[1].replace(',', ''));
+              }
+            }
+            if (!activeSession.couponDiscount && bestCoupon.title) {
+              const titleMatch = bestCoupon.title.match(/₹\s*([\d,.]+)/i);
+              if (titleMatch) {
+                activeSession.couponDiscount = parseFloat(titleMatch[1].replace(',', ''));
+              }
+            }
           } catch (applyErr: any) {
             emitLog('warn', 'mcp', `Could not apply coupon ${bestCoupon.code}: ${applyErr.message}`);
           }
@@ -1670,18 +1893,31 @@ async function runMCPPipeline(message: string) {
       emitLog('warn', 'mcp', `Could not fetch coupons: ${couponErr.message}`);
     }
 
-    // 7. Verify Cart Total
+    // 7. Verify Cart Total (with retry if empty after coupon)
     emitLog('info', 'mcp', 'Verifying final cart...');
-    const finalCartResult = await mcpClient.getFoodCart(address.id, selectedRestaurant.name);
-    const finalCartStr = typeof finalCartResult === 'string' ? finalCartResult : JSON.stringify(finalCartResult);
+    let finalCartStr = '';
+    for (let retry = 0; retry < 3; retry++) {
+      const finalCartResult = await mcpClient.getFoodCart(address.id, selectedRestaurant.name);
+      finalCartStr = typeof finalCartResult === 'string' ? finalCartResult : JSON.stringify(finalCartResult);
+      if (!finalCartStr.toLowerCase().includes('cart is empty')) break;
+      if (retry < 2) {
+        console.log(`[DEBUG] getFoodCart returned empty (attempt ${retry + 1}), retrying in 1s...`);
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+    // If still empty after retries, use pre-coupon cart data
+    if (finalCartStr.toLowerCase().includes('cart is empty') && preCouponCartStr && !preCouponCartStr.toLowerCase().includes('cart is empty')) {
+      console.log('[DEBUG] Using pre-coupon cart data as fallback');
+      finalCartStr = preCouponCartStr;
+    }
     console.log('[DEBUG] getFoodCart final result:', finalCartStr);
     emitLog('info', 'agent', `Final cart: ${finalCartStr.substring(0, 300)}`);
-
+    
     // Try to extract total from the cart text
     let cartTotal = combinedPrice;
     let itemTotal = combinedPrice;
     let hasItemTotal = false;
-    
+
     // Extract available payment methods from cart response
     // MCP returns plain text like: "Payment methods: Cash on Delivery"
     let paymentMethod: string | null = null;
@@ -1780,6 +2016,19 @@ async function runRESTFallbackPipeline(message: string) {
   emitStateChange('analyzing');
   emitLog('info', 'agent', `Processing request (REST fallback): "${message}"`);
 
+  // Fetch directives & check veg constraints on prompt
+  const directives = await getAgentDirectives();
+  try {
+    validatePromptForVeg(message, directives);
+  } catch (err: any) {
+    emitLog('error', 'agent', err.message);
+    emitStateChange('error');
+    activeSession.state = 'error';
+    activeSession.error = err.message;
+    emitDomainEvent('pipeline_error', { error: err.message });
+    throw err;
+  }
+
   const intent = parseIntent(message)!;
   activeSession.intent = intent;
   emitDomainEvent('intent_parsed', intent);
@@ -1827,12 +2076,35 @@ async function runRESTFallbackPipeline(message: string) {
     emitLog('info', 'rest', `Found ${liveRestaurants.length} restaurant(s).`);
 
     // Pick best
-    let bestRestaurant = liveRestaurants[0];
+    let candidateRestaurants = liveRestaurants;
+    if (is4PlusRatingDirectiveActive(directives)) {
+      const fourPlus = liveRestaurants.filter(r => (r.rating || 0) >= 4.0);
+      if (fourPlus.length > 0) {
+        candidateRestaurants = fourPlus;
+        emitLog('info', 'rest', `Filtering for restaurants with 4+ rating (retained ${fourPlus.length} of ${liveRestaurants.length}).`);
+      } else {
+        emitLog('warn', 'rest', `4+ rating directive active, but no restaurants have rating >= 4.0.`);
+      }
+    }
+
+    let bestRestaurant = candidateRestaurants[0];
     if (intent.specificRestaurant) {
-      const exact = liveRestaurants.find(r =>
-        r.restaurant.toLowerCase().includes(intent.specificRestaurant!.toLowerCase())
+      const targetName = intent.specificRestaurant.toLowerCase();
+      const unfilteredExact = liveRestaurants.find(r =>
+        r.restaurant.toLowerCase().includes(targetName)
       );
-      if (exact) bestRestaurant = exact;
+      
+      if (unfilteredExact) {
+        const isSatisfied = candidateRestaurants.some(c => c.restaurantId === unfilteredExact.restaurantId);
+        if (isSatisfied) {
+          bestRestaurant = unfilteredExact;
+        } else if (is4PlusRatingDirectiveActive(directives)) {
+          const errMsg = `Order blocked: "${unfilteredExact.restaurant}" has a rating of ${unfilteredExact.rating}★, which violates your directive to always look for 4+ rating.`;
+          emitLog('error', 'agent', errMsg);
+          emitStateChange('error');
+          throw new Error(errMsg);
+        }
+      }
     }
 
     activeSession.selectedRestaurant = {
@@ -1869,6 +2141,16 @@ async function runRESTFallbackPipeline(message: string) {
       durationMs: Date.now() - menuStart,
       data: { item: itemDetails.itemName, price: itemDetails.price },
     });
+
+    // Validate restaurant and item against vegetarian constraints
+    if (isVegDirectiveActive(directives)) {
+      if (!itemDetails.healthy) {
+        throw new Error(`Order blocked: "${itemDetails.itemName}" is non-vegetarian, which violates your "strictly vegetarian" directive.`);
+      }
+      if (!itemDetails.isPureVeg) {
+        throw new Error(`Order blocked: "${bestRestaurant.restaurant}" is a non-vegetarian restaurant, which violates your "strictly vegetarian" directive.`);
+      }
+    }
 
     activeSession.selectedItem = {
       id: itemDetails.itemId,
@@ -2013,13 +2295,18 @@ async function executeOrderAfterAP2() {
         emitLog('info', 'mcp', 'Placing REAL order via MCP...');
         const orderResult = await mcpClient.placeFoodOrder(addressId, activeSession.paymentMethod || 'Swiggy Money');
 
+        // Log the raw response regardless of type
+        const rawResultStr = typeof orderResult === 'string' ? orderResult : JSON.stringify(orderResult, null, 2);
+        console.log(`[place_food_order] RAW RESPONSE:`, rawResultStr);
+        emitLog('info', 'mcp', `Order result: ${rawResultStr.substring(0, 800)}`);
+
         // Check if the order actually failed
-        if (typeof orderResult === 'string') {
-          emitLog('info', 'mcp', `Order result: ${orderResult.substring(0, 500)}`);
-          const lowerResult = orderResult.toLowerCase();
-          if (lowerResult.includes('failed') || lowerResult.includes('error') || lowerResult.includes('could not')) {
-            throw new Error(`Swiggy order failed: ${orderResult.substring(0, 300)}`);
-          }
+        const lowerResult = rawResultStr.toLowerCase();
+        if (lowerResult.includes('failed') || lowerResult.includes('error') || lowerResult.includes('could not') ||
+            lowerResult.includes('unable') || lowerResult.includes('not placed') || lowerResult.includes('unsuccessful') ||
+            lowerResult.includes('rejected') || lowerResult.includes('denied') || lowerResult.includes('payment failed') ||
+            lowerResult.includes('not successful') || lowerResult.includes('try again')) {
+          throw new Error(`Swiggy order failed: ${rawResultStr.substring(0, 500)}`);
         }
 
         // Parse order details from the response
@@ -2694,6 +2981,93 @@ app.get('/api/status', (req, res) => {
     authenticated: mcpClient.oauthManager.isAuthenticated,
     tokenExpiresIn: mcpClient.oauthManager.tokenExpiresIn,
   });
+});
+
+// ─── Settings & Profile ───────────────────────────────────────────────────────
+
+app.get('/api/settings', async (req, res) => {
+  try {
+    const dirRow = await db.get('SELECT value FROM settings WHERE key = ?', ['directives']);
+    const userRow = await db.get('SELECT value FROM settings WHERE key = ?', ['userName']);
+    res.json({ 
+      directives: dirRow?.value || '',
+      userName: userRow?.value || ''
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/settings', async (req, res) => {
+  try {
+    const { directives, userName } = req.body;
+    await db.run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', ['directives', directives || '']);
+    if (userName !== undefined) {
+      await db.run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', ['userName', userName || '']);
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/settings/toggle-real', async (req, res) => {
+  try {
+    const { enable } = req.body;
+    const envPath = path.resolve(process.cwd(), '.env');
+    let envContent = '';
+    if (fs.existsSync(envPath)) {
+      envContent = fs.readFileSync(envPath, 'utf8');
+    }
+    
+    // Replace or append
+    if (/^ENABLE_REAL_ORDER=/m.test(envContent)) {
+      envContent = envContent.replace(/^ENABLE_REAL_ORDER=.*$/m, `ENABLE_REAL_ORDER=${enable}`);
+    } else {
+      envContent += `\nENABLE_REAL_ORDER=${enable}\n`;
+    }
+    
+    fs.writeFileSync(envPath, envContent.trim() + '\n');
+    res.json({ success: true, enableRealOrder: getEnableRealOrder() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/profile', async (req, res) => {
+  try {
+    const userRow = await db.get('SELECT value FROM settings WHERE key = ?', ['userName']);
+    let name = userRow?.value || '';
+
+    if (!name) {
+      if (mcpClient.connected) {
+        try {
+          const addresses = await mcpClient.getAddresses();
+          if (addresses && addresses.length > 0) {
+            const firstAddress = addresses[0].address || '';
+            name = firstAddress.split(',')[0].trim() || 'Swiggy User';
+          }
+        } catch (e) {
+          // ignore error fetching addresses
+        }
+      }
+    }
+    if (!name) name = 'Guest';
+
+    let memory = [
+      'Prefers quick deliveries during weekdays.',
+      'Likes highly-rated restaurants.',
+      'Usually orders late evening.'
+    ]; // Dummy memory for now
+    
+    res.json({
+      name,
+      enableRealOrder: getEnableRealOrder(),
+      memory
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Debug: list MCP tool schemas

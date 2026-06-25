@@ -141,6 +141,8 @@ export class SwiggyScraper {
     const menuCards = data?.data?.cards || [];
     let foundItem: any = null;
     let foundPrice = 0;
+    let totalItemsScanned = 0;
+    let nonVegItemsScanned = 0;
     
     for (const card of menuCards) {
       const categories = card?.groupedCard?.cardGroupMap?.REGULAR?.cards || [];
@@ -159,28 +161,34 @@ export class SwiggyScraper {
           const item = ic?.card?.info;
           if (!item) continue;
           
+          totalItemsScanned++;
+          const isItemVeg = item.isVeg === 1 || item.isVeg === true || item.itemAttribute?.vegClassifier === 'VEG';
+          if (!isItemVeg) {
+            nonVegItemsScanned++;
+          }
+          
           if (item.name?.toLowerCase().includes(itemQuery.toLowerCase())) {
             foundItem = item;
             foundPrice = (item.price || item.defaultPrice || 0) / 100; // Swiggy prices are in paisa
             this.log(`[Swiggy API] Found item: ${item.name} | ₹${foundPrice} | ID: ${item.id}`);
-            break;
           }
         }
-        if (foundItem) break;
       }
-      if (foundItem) break;
     }
 
     if (!foundItem) {
       throw new Error(`Item '${itemQuery}' not found on menu of ${restaurantName}.`);
     }
 
+    const isFoundVeg = foundItem.isVeg === 1 || foundItem.isVeg === true || foundItem.itemAttribute?.vegClassifier === 'VEG';
+
     this.log(`[Swiggy API] Item "${foundItem.name}" selected at ₹${foundPrice}.`);
     return { 
       itemName: foundItem.name, 
       itemId: foundItem.id, 
       price: foundPrice,
-      healthy: foundItem.isVeg || false 
+      healthy: isFoundVeg,
+      isPureVeg: nonVegItemsScanned === 0 && totalItemsScanned > 0
     };
   }
 

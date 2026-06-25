@@ -100,18 +100,16 @@ const AgentTimeline: React.FC<AgentTimelineProps> = ({
   const showCartSummary = cartTotal != null && currentIdx >= STATE_ORDER.indexOf('applying_coupons');
 
   return (
-    <div className="w-full max-w-2xl mx-auto px-4 py-6 animate-slide-up">
-      {/* User query */}
-      <div className="mb-8 flex justify-end">
-        <div className="chat-bubble chat-bubble-user">
-          <p>{userQuery}</p>
-        </div>
-      </div>
+    <div className="w-full h-full animate-slide-up flex flex-col">
+      {/* Title */}
+      <h3 className="font-headline-md text-primary mb-8">Order Pipeline</h3>
 
       {/* Vertical Timeline */}
-      <div className="relative">
+      <div className="relative flex-1">
         {/* Timeline line */}
-        <div className="absolute left-[19px] top-0 bottom-0 w-[2px] bg-gradient-to-b from-swiggy/40 via-white/[0.06] to-transparent" />
+        <div className="pipeline-line" />
+        {/* Progress line */}
+        <div className="pipeline-progress" style={{ height: `${Math.min(100, Math.max(0, (currentIdx / (STEPS.length - 1)) * 100))}%` }} />
 
         {STEPS.map((step, i) => {
           const status = getStepStatus(step);
@@ -130,35 +128,38 @@ const AgentTimeline: React.FC<AgentTimelineProps> = ({
                 className="relative flex items-start gap-4 mb-6"
               >
                 {/* Node dot */}
-                <div className={`relative z-10 w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 transition-all duration-500 ${
+                <div className={`relative z-10 w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0 transition-all duration-500 mt-1 ${
                   status === 'active'
-                    ? 'bg-swiggy/15 border border-swiggy/50 shadow-glow-swiggy'
+                    ? 'bg-primary-container border-2 border-primary-container glow-orange animate-pulse'
                     : status === 'completed'
-                    ? 'bg-emerald/10 border border-emerald/40'
+                    ? 'bg-primary-container glow-orange'
                     : status === 'error'
-                    ? 'bg-red-500/10 border border-red-500/40'
-                    : 'bg-panel border border-white/[0.06]'
+                    ? 'bg-error border border-error'
+                    : 'bg-white/10 opacity-30 grayscale'
                 }`}>
-                  {status === 'active' && <Loader2 className="w-4 h-4 text-swiggy animate-spin" />}
-                  {status === 'completed' && <CheckCircle2 className="w-4 h-4 text-emerald" />}
-                  {status === 'error' && <AlertCircle className="w-4 h-4 text-red-500" />}
-                  {status === 'pending' && <Icon className="w-4 h-4 text-ink-tertiary" />}
+                  {status === 'active' && <div className="w-2 h-2 rounded-full bg-white animate-pulse" />}
+                  {status === 'completed' && <CheckCircle2 className="w-[12px] h-[12px] text-white" style={{ fontVariationSettings: "'FILL' 1" }} />}
+                  {status === 'error' && <AlertCircle className="w-[12px] h-[12px] text-white" />}
+                  {status === 'pending' && <div className="w-2 h-2 rounded-full bg-transparent" />}
                 </div>
 
                 {/* Content */}
-                <div className="flex-1 min-w-0 pt-2">
-                  <div className="flex items-center gap-2">
-                    <span className={`text-sm font-medium ${
-                      status === 'active' ? 'text-swiggy' :
-                      status === 'completed' ? 'text-ink-primary' :
-                      status === 'error' ? 'text-red-400' :
-                      'text-ink-tertiary'
-                    }`}>
-                      {step.label}
-                    </span>
-                    {duration && status === 'completed' && (
-                      <span className="text-[10px] font-mono text-emerald/50">{duration}ms</span>
-                    )}
+                <div className={`flex-1 min-w-0 ${status === 'pending' && i !== 0 ? 'opacity-50 grayscale' : ''}`}>
+                  <div className="flex flex-col">
+                    <p className="font-label-md text-primary uppercase tracking-widest text-[10px]">Step {i + 1}</p>
+                    <p className="font-body-md text-on-surface font-semibold flex items-center gap-2">
+                      <span className={`text-sm font-medium ${
+                        status === 'active' ? 'text-swiggy' :
+                        status === 'completed' ? 'text-ink-primary' :
+                        status === 'error' ? 'text-red-400' :
+                        'text-ink-tertiary'
+                      }`}>
+                        {step.label}
+                      </span>
+                      {duration && status === 'completed' && (
+                        <span className="text-[10px] font-mono text-emerald/50">{duration}ms</span>
+                      )}
+                    </p>
                   </div>
 
                   {/* Contextual detail for completed steps */}

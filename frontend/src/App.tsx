@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
 import Header from './components/Header';
 import HeroInput from './components/HeroInput';
 import AgentTimeline from './components/AgentTimeline';
@@ -9,6 +10,7 @@ import OrderTracking from './components/OrderTracking';
 import CartSummary from './components/CartSummary';
 import FeastSummary from './components/FeastSummary';
 import FeastTracker from './components/FeastTracker';
+import ProfileMenu from './components/ProfileMenu';
 import InstamartSummary from './components/InstamartSummary';
 import InstamartTracker from './components/InstamartTracker';
 import InstamartAP2Modal from './components/InstamartAP2Modal';
@@ -16,6 +18,7 @@ import InstamartOrderHistory from './components/InstamartOrderHistory';
 import CouponSelector from './components/CouponSelector';
 import RestaurantSelector from './components/RestaurantSelector';
 import AgentChat from './components/AgentChat';
+import { MapPin, ChefHat, Search, Target, LayoutDashboard, Clock, History, FileText, ChevronRight, CheckCircle2, ChevronDown, CheckCircle, LogIn, AlertTriangle } from 'lucide-react';
 
 /* ─── Types ─── */
 interface ToolCall {
@@ -153,6 +156,8 @@ const App: React.FC = () => {
   const [isApproving, setIsApproving] = useState(false);
   const [verificationSteps, setVerificationSteps] = useState(VERIFICATION_STEPS);
   const [authenticated, setAuthenticated] = useState(false);
+  const [showVariantError, setShowVariantError] = useState(false);
+  const [blockedError, setBlockedError] = useState<string | null>(null);
 
   // New states for features
   const [showRestaurantSelector, setShowRestaurantSelector] = useState(false);
@@ -178,6 +183,10 @@ const App: React.FC = () => {
 
   // Instamart state
   const [instamartAP2Data, setInstamartAP2Data] = useState<any>(null);
+  
+  // Profile & Settings
+  const [showProfile, setShowProfile] = useState(false);
+  const [isLiveFire, setIsLiveFire] = useState(false);
   const [instamartCart, setInstamartCart] = useState<any>(null);
   const [showInstamartTracker, setShowInstamartTracker] = useState(false);
   const [instamartTrackerData, setInstamartTrackerData] = useState<any>(null);
@@ -192,6 +201,9 @@ const App: React.FC = () => {
       const res = await fetch('/api/auth/status');
       const data = await res.json();
       setAuthenticated(data.authenticated);
+      if (data.authenticated) {
+        fetch('/api/orders').then(r => r.json()).then(setOrders).catch(() => {});
+      }
     } catch { setAuthenticated(false); }
   }, []);
 
@@ -214,6 +226,7 @@ const App: React.FC = () => {
     } catch (err) { console.error('Login failed:', err); }
   };
 
+
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
@@ -221,6 +234,7 @@ const App: React.FC = () => {
       
       // Reset all frontend state
       setStatus('idle');
+      setOrders([]); // Clear history
       setShowTracking(false);
       setOrderData(null);
       setShowCartSummary(false);
@@ -233,6 +247,21 @@ const App: React.FC = () => {
       setScheduleInfo(null);
       setCoupons([]);
       setCouponResult(null);
+
+      // Reset feast state
+      setFeastAP2Orders(null);
+      setShowFeastSummary(false);
+      setFeastCartOrders([]);
+      setShowFeastTracker(false);
+      setFeastTrackerOrders([]);
+      setFeastGrandTotal(0);
+      setFeastAlignedEta(0);
+
+      // Reset Instamart state
+      setInstamartCart(null);
+      setShowInstamartTracker(false);
+      setInstamartTrackerData(null);
+      setInstamartAP2Data(null);
     } catch (err) { console.error('Logout failed:', err); }
   };
 
@@ -283,7 +312,19 @@ const App: React.FC = () => {
           ));
           break;
 
+        case 'pipeline_error':
+          if (data.error) {
+            setBlockedError(data.error);
+          }
+          break;
+
         case 'log':
+          if (data.message && data.message.includes("items may require variant/addon selection")) {
+            setShowVariantError(true);
+          }
+          if (data.message && (data.message.includes("Order blocked:") || data.message.includes("Pipeline failed:"))) {
+            setBlockedError(data.message.replace(/^(?:[SYS] )?(?:Order blocked:|Pipeline failed:)\s*/i, ''));
+          }
           setLogs(prev => [...prev, {
             timestamp: data.timestamp || new Date().toISOString(),
             level: data.level || 'info',
@@ -685,128 +726,151 @@ const App: React.FC = () => {
 
   /* ─── Render ─── */
   return (
-    <div className="min-h-screen bg-void relative">
-      <div className="bg-mesh" />
+    <div className="min-h-screen bg-background relative text-on-surface overflow-hidden">
+      <div className="mesh-gradient" />
 
-      <div className="relative z-10 flex flex-col min-h-screen">
-        <Header
-          status={status}
-          orderCount={orders.filter(o => o.restaurant !== 'Instamart').length}
-          onOpenHistory={() => setShowHistory(true)}
-          isActive={isActive}
-          authenticated={authenticated}
-          onLogin={handleLogin}
-          onLogout={handleLogout}
-          imOrderCount={orders.filter(o => o.restaurant === 'Instamart').length}
-          onOpenInstamartHistory={() => setShowInstamartHistory(true)}
-        />
+      <Header
+        status={status}
+        orderCount={orders.filter(o => o.restaurant !== 'Instamart').length}
+        onOpenHistory={() => setShowHistory(true)}
+        isActive={isActive}
+        authenticated={authenticated}
+        onLogin={handleLogin}
+        onLogout={handleLogout}
+        imOrderCount={orders.filter(o => o.restaurant === 'Instamart').length}
+        onOpenInstamartHistory={() => setShowInstamartHistory(true)}
+        onOpenProfile={() => setShowProfile(true)}
+      />
 
-        {/* Hero (idle state) */}
-        {!showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker && (
-          <HeroInput onSend={handleSend} isActive={isActive} />
-        )}
-
-        {/* Feast Summary (cart-only mode, multi-restaurant) */}
-        {showFeastSummary && feastCartOrders.length > 0 && (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
-            <FeastSummary
-              orders={feastCartOrders}
-              grandTotal={feastGrandTotal}
-              onNewOrder={handleNewOrder}
-            />
+      <main className="pt-24 px-8 h-screen flex gap-6 pb-20 z-10">
+        {/* Left Panel: Conversational UI */}
+        <section className={`transition-all duration-500 ease-in-out flex-col h-full relative ${isActive ? 'w-full md:w-[400px] lg:w-[450px] flex shrink-0' : 'w-full flex max-w-4xl mx-auto'}`}>
+          <div className="glass-panel rounded-3xl flex-1 flex flex-col p-8 overflow-hidden shadow-2xl">
+            {!showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker ? (
+              <HeroInput onSend={handleSend} isActive={false} />
+            ) : (
+              <div className="flex-1 flex flex-col overflow-hidden gap-4">
+                <div className="flex-1 overflow-y-auto scrollbar-hide p-4 bg-black/20 rounded-2xl border border-white/5">
+                  <ExecutionTrace logs={logs} toolCalls={toolCalls} isActive={isPipeline} />
+                </div>
+                {showTracking && orderData && (
+                  <div className="mt-2 shrink-0">
+                    <AgentChat orderId={orderData.orderId} isVisible={true} />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-        )}
+        </section>
 
-        {/* Feast Tracker (real-order mode, multi-restaurant) */}
-        {showFeastTracker && feastTrackerOrders.length > 0 && (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
-            <FeastTracker
-              orders={feastTrackerOrders}
-              grandTotal={feastGrandTotal}
-              alignedEta={feastAlignedEta}
-              onNewOrder={handleNewOrder}
-            />
-          </div>
-        )}
+        {/* Right Panel: HUD & Cart */}
+        {isActive && (
+          <aside className="flex-1 flex flex-col gap-6 h-full overflow-y-auto scrollbar-hide pb-20 animate-fade-in">
+            {isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <AgentTimeline
+                  userQuery={userQuery}
+                  currentState={status}
+                  toolCalls={toolCalls}
+                  logs={logs}
+                  restaurant={selectedRestaurant}
+                  addressLabel={addressLabel}
+                  cartTotal={cartTotal}
+                  scheduleInfo={scheduleInfo}
+                  onCancelScheduled={status === 'scheduling_order' ? handleCancelScheduled : undefined}
+                />
+              </div>
+            )}
 
-        {/* Instamart Summary */}
-        {instamartCart && !showInstamartTracker && (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
-            <InstamartSummary cart={instamartCart} onNewOrder={handleNewOrder} />
-          </div>
-        )}
+            {showCartSummary && cartReadyData && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <CartSummary
+                  restaurant={cartReadyData.restaurant}
+                  deliveryTime={cartReadyData.deliveryTime}
+                  items={cartReadyData.items}
+                  itemTotal={cartReadyData.itemTotal}
+                  coupon={cartReadyData.coupon}
+                  couponDiscount={cartReadyData.couponDiscount}
+                  deliveryFee={cartReadyData.deliveryFee}
+                  taxes={cartReadyData.taxes}
+                  toPay={cartReadyData.toPay}
+                  onNewOrder={handleNewOrder}
+                />
+              </div>
+            )}
 
-        {/* Instamart Tracker */}
-        {showInstamartTracker && instamartTrackerData && (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
-            <InstamartTracker order={instamartTrackerData} onNewOrder={handleNewOrder} />
-          </div>
-        )}
+            {showFeastSummary && feastCartOrders.length > 0 && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <FeastSummary orders={feastCartOrders} grandTotal={feastGrandTotal} onNewOrder={handleNewOrder} />
+              </div>
+            )}
 
-        {/* Cart Summary (cart-only mode) */}
-        {showCartSummary && cartReadyData && (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
-            <CartSummary
-              restaurant={cartReadyData.restaurant}
-              deliveryTime={cartReadyData.deliveryTime}
-              items={cartReadyData.items}
-              itemTotal={cartReadyData.itemTotal}
-              coupon={cartReadyData.coupon}
-              couponDiscount={cartReadyData.couponDiscount}
-              deliveryFee={cartReadyData.deliveryFee}
-              taxes={cartReadyData.taxes}
-              toPay={cartReadyData.toPay}
-              onNewOrder={handleNewOrder}
-            />
-          </div>
-        )}
+            {showFeastTracker && feastTrackerOrders.length > 0 && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <FeastTracker orders={feastTrackerOrders} grandTotal={feastGrandTotal} alignedEta={feastAlignedEta} onNewOrder={handleNewOrder} />
+              </div>
+            )}
 
-        {/* Tracking view (after order placed) */}
-        {showTracking && orderData && (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 24px 24px' }}>
-            <OrderTracking
-              orderId={orderData.orderId}
-              restaurant={orderData.restaurant}
-              item={orderData.item}
-              amount={orderData.amount}
-              eta={orderData.eta}
-              onNewOrder={handleNewOrder}
-            />
-            <AgentChat
-              orderId={orderData.orderId}
-              isVisible={true}
-            />
-          </div>
-        )}
+            {instamartCart && !showInstamartTracker && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <InstamartSummary cart={instamartCart} onNewOrder={handleNewOrder} />
+              </div>
+            )}
 
-        {/* Pipeline (active state, not tracking) */}
-        {isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker && (
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: '1fr 380px',
-            gap: 16,
-            padding: '0 24px 24px',
-            flex: 1,
-            minHeight: 0,
-          }}>
-            <AgentTimeline
-              userQuery={userQuery}
-              currentState={status}
-              toolCalls={toolCalls}
-              logs={logs}
-              restaurant={selectedRestaurant}
-              addressLabel={addressLabel}
-              cartTotal={cartTotal}
-              scheduleInfo={scheduleInfo}
-              onCancelScheduled={status === 'scheduling_order' ? handleCancelScheduled : undefined}
-            />
-            <ExecutionTrace
-              logs={logs}
-              toolCalls={toolCalls}
-              isActive={isPipeline}
-            />
-          </div>
+            {showInstamartTracker && instamartTrackerData && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <InstamartTracker order={instamartTrackerData} onNewOrder={handleNewOrder} />
+              </div>
+            )}
+
+            {showTracking && orderData && (
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+                <OrderTracking
+                  orderId={orderData.orderId}
+                  restaurant={orderData.restaurant}
+                  item={orderData.item}
+                  amount={orderData.amount}
+                  eta={orderData.eta}
+                  onNewOrder={handleNewOrder}
+                />
+              </div>
+            )}
+          </aside>
         )}
+      </main>
+
+      {/* Disclaimer */}
+      <div className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 text-on-surface-variant/30 text-[9px] font-medium tracking-wider uppercase">
+        Disclaimer : items which may require variant/addon selection is coming soon..
+      </div>
+
+      {/* Developer Credit */}
+      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 text-on-surface-variant/50 text-[10px] font-medium tracking-wide transition-all">
+        <span>Developed by Tandon Hawes</span>
+        <span className="w-1 h-1 rounded-full bg-white/10 mx-0.5"></span>
+        <a 
+          href="https://www.linkedin.com/in/tandonhawes/" 
+          target="_blank" 
+          rel="noopener noreferrer"
+          className="flex items-center gap-1.5 text-[#0a66c2] hover:brightness-125 transition-all group"
+        >
+          <svg className="w-3 h-3 group-hover:scale-110 transition-transform fill-current" viewBox="0 0 24 24">
+            <path d="M19 0h-14c-2.761 0-5 2.239-5 5v14c0 2.761 2.239 5 5 5h14c2.762 0 5-2.239 5-5v-14c0-2.761-2.238-5-5-5zm-11 19h-3v-11h3v11zm-1.5-12.268c-.966 0-1.75-.79-1.75-1.764s.784-1.764 1.75-1.764 1.75.79 1.75 1.764-.783 1.764-1.75 1.764zm13.5 12.268h-3v-5.604c0-3.368-4-3.113-4 0v5.604h-3v-11h3v1.765c1.396-2.586 7-2.777 7 2.476v6.759z"/>
+          </svg>
+          <span>Connect</span>
+        </a>
+      </div>
+
+      <ProfileMenu 
+        isOpen={showProfile} 
+        onClose={() => setShowProfile(false)} 
+        onLiveFireToggle={(enable) => setIsLiveFire(enable)}
+      />
+
+      {/* AI Pulse Orb */}
+      <div className="fixed bottom-12 right-12 w-32 h-32 pointer-events-none z-50">
+        <div className={`absolute inset-0 rounded-full blur-[40px] animate-pulse ${isLiveFire ? 'bg-red-500/20' : 'bg-primary/20'}`}></div>
+        <div className={`absolute inset-4 rounded-full blur-[20px] animate-pulse ${isLiveFire ? 'bg-red-500/10' : 'bg-secondary/10'}`} style={{ animationDelay: '1s' }}></div>
       </div>
 
       {/* AP2 Modal */}
@@ -884,6 +948,76 @@ const App: React.FC = () => {
         onClose={() => setShowInstamartHistory(false)}
         orders={orders.filter((o: any) => o.restaurant === 'Instamart')}
       />
+
+      {/* Variant Error Modal */}
+      <AnimatePresence>
+        {showVariantError && (
+          <motion.div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setShowVariantError(false)}
+          >
+            <motion.div
+              className="bg-surface p-8 rounded-3xl max-w-sm w-full text-center shadow-2xl border border-white/10"
+              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.9, y: 20 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-16 h-16 rounded-full bg-red-500/20 text-red-500 flex items-center justify-center mx-auto mb-5 shadow-inner border border-red-500/30">
+                <AlertTriangle className="w-8 h-8" />
+              </div>
+              <h3 className="text-xl font-bold text-ink-primary mb-3">Variant Selection</h3>
+              <p className="text-sm text-on-surface-variant mb-8 leading-relaxed">
+                Items which may require variant/addon selection is coming soon. Try another item.
+              </p>
+              <button
+                className="w-full py-3 rounded-xl bg-primary text-white font-medium transition-all shadow-glow-sm hover:brightness-110"
+                onClick={() => setShowVariantError(false)}
+              >
+                Got it
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Directive Violation Modal */}
+      <AnimatePresence>
+        {blockedError && (
+          <motion.div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setBlockedError(null)}
+          >
+            <motion.div
+              className="bg-surface p-8 rounded-3xl max-w-sm w-full text-center shadow-2xl border border-white/10"
+              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.9, y: 20 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-16 h-16 rounded-full bg-red-500/20 text-red-500 flex items-center justify-center mx-auto mb-5 shadow-inner border border-red-500/30">
+                <AlertTriangle className="w-8 h-8 animate-pulse" />
+              </div>
+              <h3 className="text-xl font-bold text-ink-primary mb-3">Order Blocked</h3>
+              <p className="text-sm text-on-surface-variant mb-8 leading-relaxed">
+                {blockedError}
+              </p>
+              <button
+                className="w-full py-3 rounded-xl bg-primary text-white font-medium transition-all shadow-glow-sm hover:brightness-110"
+                onClick={() => setBlockedError(null)}
+              >
+                Dismiss
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

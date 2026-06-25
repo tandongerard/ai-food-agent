@@ -123,17 +123,17 @@ body {
 /* --- Glass Panel --- */
 @layer components {
   .glass-panel {
-    background: rgba(13, 17, 23, 0.8);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.03);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: var(--radius-lg);
     transition: border-color var(--duration-normal) var(--ease-smooth),
                 box-shadow var(--duration-normal) var(--ease-smooth);
   }
 
   .glass-panel:hover {
-    border-color: var(--border-medium);
+    border-color: rgba(255, 255, 255, 0.2);
   }
 
   .glass-panel-active {
@@ -180,6 +180,61 @@ body {
   background: radial-gradient(circle at 30% 40%, rgba(255,82,0,0.03) 0%, transparent 40%),
               radial-gradient(circle at 70% 60%, rgba(124,58,237,0.03) 0%, transparent 40%);
   animation: mesh-drift 30s ease-in-out infinite;
+}
+
+/* --- Stitch Mesh Gradient & Styles --- */
+.mesh-gradient {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    z-index: -1;
+    background: 
+        radial-gradient(circle at 10% 20%, rgba(96, 1, 209, 0.15) 0%, transparent 40%),
+        radial-gradient(circle at 90% 80%, rgba(255, 82, 0, 0.1) 0%, transparent 40%);
+}
+
+.glow-orange {
+    box-shadow: 0 0 20px rgba(255, 82, 0, 0.3);
+}
+
+.glow-emerald {
+    box-shadow: 0 0 25px rgba(0, 165, 114, 0.4);
+    animation: pulse-glow 3s infinite;
+}
+
+.scrollbar-hide::-webkit-scrollbar {
+    display: none;
+}
+
+.agent-bubble {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.user-bubble {
+    background: linear-gradient(135deg, #ff5200 0%, #ff8300 100%);
+}
+
+.pipeline-line {
+    position: absolute;
+    left: 11px;
+    top: 24px;
+    bottom: 24px;
+    width: 2px;
+    background: rgba(255, 255, 255, 0.1);
+}
+
+.pipeline-progress {
+    position: absolute;
+    left: 11px;
+    top: 24px;
+    height: 66%;
+    width: 2px;
+    background: #ff5200;
+    box-shadow: 0 0 10px #ff5200;
+    transition: height 0.5s ease;
 }
 
 /* --- Pipeline Node Styles --- */
