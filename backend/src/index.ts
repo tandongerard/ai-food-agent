@@ -12,6 +12,8 @@ import {
   MenuItem,
   Cart,
   Coupon,
+  PaymentOption,
+  parsePaymentOptions,
 } from './mcpClient';
 import { runInstamartPipeline, executeInstamartOrderAfterAP2 } from './instamartPipeline';
 import { SwiggyScraper, ScrapedRestaurant } from './swiggyScraper';
@@ -206,6 +208,7 @@ type AgentState =
   | 'requesting_ap2'
   | 'scheduling_order'
   | 'placing_order'
+  | 'pending_payment'
   | 'tracking'
   | 'completed'
   | 'error';
@@ -261,6 +264,10 @@ interface AgentSession {
   orderEta: number | null;
   orderTotal: number | null;
   paymentMethod: string | null;
+  intentApp: string | null;
+  generateUPIQR: boolean;
+  vpa?: string;
+  availablePaymentMethods: any[] | null;
   error: string | null;
   feast: {
     enabled: boolean;
@@ -288,6 +295,9 @@ function freshSession(): AgentSession {
     orderEta: null,
     orderTotal: null,
     paymentMethod: null,
+    intentApp: null,
+    generateUPIQR: false,
+    availablePaymentMethods: null,
     error: null,
     feast: null,
   };
@@ -332,8 +342,18 @@ let sseClients: express.Response[] = [];
 
 function broadcast(event: SSEEvent) {
   const data = JSON.stringify(event);
+  const dead: express.Response[] = [];
   for (const client of sseClients) {
-    client.write(`data: ${data}\n\n`);
+    // A write to a half-closed connection throws synchronously and would
+    // otherwise abort the calling pipeline (e.g. mid order placement).
+    try {
+      client.write(`data: ${data}\n\n`);
+    } catch {
+      dead.push(client);
+    }
+  }
+  if (dead.length > 0) {
+    sseClients = sseClients.filter(c => !dead.includes(c));
   }
 }
 
@@ -374,7 +394,7 @@ function emitLegacySession() {
       ? {
           restaurant: activeSession.selectedRestaurant?.name || '',
           item: activeSession.selectedItem.name,
-          price: (activeSession.selectedItem.price || activeSession.selectedItem.defaultPrice || 0),
+          price: activeSession.orderTotal || ((activeSession.selectedItem.price || activeSession.selectedItem.defaultPrice || 0) * (activeSession.intent?.quantity || 1)),
           deliveryTime: activeSession.selectedRestaurant?.deliveryTime || 0,
           restaurantId: activeSession.selectedRestaurant?.id || '',
         }
@@ -463,6 +483,7 @@ function parseIntent(message: string): AgentSession['intent'] {
   let searchQuery = message
     .replace(/\b(order|get|i want|please|from|me|a|an|the|some)\b/gi, '')
     .replace(/\b(to my.*?address|to my.*?home|to my.*?house|to home|to bangalore.*?)\b/gi, '')
+    .replace(/\b(?:in|after)\s+\d+\s*(?:hour|hr|minute|min|mins|hours|hrs)s?\b/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -634,6 +655,100 @@ function is4PlusRatingDirectiveActive(directives: string): boolean {
   return /\b(?:4\+?\s*(?:star|rating)|rating\s*(?:of\s*)?4\+?|four\s*star)\b/i.test(directives);
 }
 
+// ─── Dish Infographic Image Mapping ──────────────────────────────────────────
+
+interface DishImageEntry {
+  keywords: string[];
+  image: string;
+  isVeg: boolean;
+  category: string;
+}
+
+const DISH_IMAGE_LIBRARY: DishImageEntry[] = [
+  { keywords: ['biryani', 'biriyani', 'briyani'], image: '/dishes/biryani.png', isVeg: false, category: 'Indian' },
+  { keywords: ['butter chicken', 'murgh makhani'], image: '/dishes/butter_chicken.png', isVeg: false, category: 'North Indian' },
+  { keywords: ['paneer tikka', 'tikka paneer'], image: '/dishes/paneer_tikka.png', isVeg: true, category: 'North Indian' },
+  { keywords: ['butter paneer', 'paneer butter masala', 'paneer makhani', 'shahi paneer'], image: '/dishes/butter_paneer.png', isVeg: true, category: 'North Indian' },
+  { keywords: ['masala dosa', 'dosa', 'paper dosa', 'crispy dosa'], image: '/dishes/masala_dosa.png', isVeg: true, category: 'South Indian' },
+  { keywords: ['idli', 'idli sambar', 'idly'], image: '/dishes/masala_dosa.png', isVeg: true, category: 'South Indian' },
+  { keywords: ['chole bhature', 'chhole bhature', 'chole bature'], image: '/dishes/thali.png', isVeg: true, category: 'North Indian' },
+  { keywords: ['pizza', 'margherita', 'farmhouse'], image: '/dishes/pizza.png', isVeg: true, category: 'Italian' },
+  { keywords: ['pasta', 'penne', 'spaghetti', 'alfredo', 'arrabiata'], image: '/dishes/pasta.png', isVeg: true, category: 'Italian' },
+  { keywords: ['burger', 'zinger', 'whopper'], image: '/dishes/burger.png', isVeg: false, category: 'Fast Food' },
+  { keywords: ['noodles', 'hakka noodles', 'chow mein', 'schezwan noodles'], image: '/dishes/noodles.png', isVeg: true, category: 'Asian' },
+  { keywords: ['fried rice', 'veg fried rice', 'schezwan rice'], image: '/dishes/fried_rice.png', isVeg: true, category: 'Asian' },
+  { keywords: ['momos', 'momo', 'dumpling', 'dim sum'], image: '/dishes/momos.png', isVeg: true, category: 'Asian' },
+  { keywords: ['cappuccino', 'latte', 'espresso', 'americano', 'coffee'], image: '/dishes/cappuccino.png', isVeg: true, category: 'Café' },
+  { keywords: ['chai', 'tea', 'masala chai', 'cutting chai'], image: '/dishes/chai.png', isVeg: true, category: 'Café' },
+  { keywords: ['thali', 'veg thali', 'north indian thali', 'south indian thali', 'meals'], image: '/dishes/thali.png', isVeg: true, category: 'Indian' },
+  { keywords: ['garlic bread', 'cheesy garlic bread'], image: '/dishes/garlic_bread.png', isVeg: true, category: 'Italian' },
+  { keywords: ['sandwich', 'grilled sandwich', 'club sandwich'], image: '/dishes/garlic_bread.png', isVeg: true, category: 'Fast Food' },
+  { keywords: ['cake', 'pastry', 'brownie', 'dessert'], image: '/dishes/cappuccino.png', isVeg: true, category: 'Dessert' },
+  { keywords: ['ice cream', 'gelato', 'sundae', 'kulfi'], image: '/dishes/chai.png', isVeg: true, category: 'Dessert' },
+  { keywords: ['wrap', 'roll', 'kathi roll', 'frankie'], image: '/dishes/momos.png', isVeg: true, category: 'Fast Food' },
+  { keywords: ['pad thai', 'thai'], image: '/dishes/pad_thai.png', isVeg: false, category: 'Asian' },
+  { keywords: ['lassi', 'sweet lassi', 'dry fruit lassi'], image: '/dishes/lassi.png', isVeg: true, category: 'Beverage' },
+  { keywords: ['chicken', 'mutton', 'botti', 'fish', 'pork', 'beef', 'meat', 'kabab', 'kebab', 'fry', 'non-veg', 'nonveg'], image: '/dishes/butter_chicken.png', isVeg: false, category: 'Non-Veg' },
+  { keywords: ['paneer', 'dal', 'sabji', 'curry', 'veg', 'rice', 'roti', 'naan', 'paratha'], image: '/dishes/butter_paneer.png', isVeg: true, category: 'Veg' },
+  { keywords: ['puff', 'bun', 'roll', 'sandwich', 'bread', 'toast'], image: '/dishes/garlic_bread.png', isVeg: true, category: 'Bakery' },
+  { keywords: ['cake', 'pastry', 'dessert', 'sweet', 'ice cream', 'lassee', 'shake'], image: '/dishes/lassi.png', isVeg: true, category: 'Dessert' },
+  { keywords: ['coffee', 'tea', 'chai', 'beverage', 'drink'], image: '/dishes/cappuccino.png', isVeg: true, category: 'Beverage' },
+];
+
+const HERO_IMAGES = [
+  { image: '/hero/margherita_pizza.png', isVeg: true, dish: 'Margherita Pizza' },
+  { image: '/hero/chicken_biryani.png', isVeg: false, dish: 'Chicken Biryani' },
+  { image: '/hero/butter_paneer.png', isVeg: true, dish: 'Butter Paneer' },
+  { image: '/hero/masala_dosa.png', isVeg: true, dish: 'Masala Dosa' },
+  { image: '/hero/cappuccino.png', isVeg: true, dish: 'Cappuccino' },
+  { image: '/hero/pad_thai.png', isVeg: false, dish: 'Pad Thai' },
+];
+
+/**
+ * Find the best matching dish image for a given prompt/item name.
+ */
+function matchDishImage(prompt: string, specificItem?: string): { imageUrl: string; dishName: string } | null {
+  const searchStr = specificItem || prompt;
+  const lower = searchStr.toLowerCase();
+  let bestMatch: DishImageEntry | null = null;
+  let bestKeywordLen = 0;
+
+  for (const entry of DISH_IMAGE_LIBRARY) {
+    for (const kw of entry.keywords) {
+      if (lower.includes(kw) && kw.length > bestKeywordLen) {
+        bestMatch = entry;
+        bestKeywordLen = kw.length;
+      }
+    }
+  }
+
+  if (bestMatch) {
+    // Capitalize the matched keyword for display
+    const displayName = bestMatch.keywords[0].split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+    return { imageUrl: bestMatch.image, dishName: displayName };
+  }
+
+  // Fallback to LoremFlickr for dynamic real-time image rendering
+  const fallbackName = specificItem ? 
+    specificItem.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') : 
+    'Delicious Food';
+  
+  const query = encodeURIComponent((specificItem || 'food').replace(/\s+/g, ','));
+  return {
+    imageUrl: `https://loremflickr.com/1600/900/${query},food,delicious/all`,
+    dishName: fallbackName
+  };
+}
+
+/**
+ * Emit dish visual SSE event based on user prompt.
+ */
+function emitDishVisual(message: string, specificItem?: string) {
+  const match = matchDishImage(message, specificItem);
+  if (match) {
+    broadcast({ type: 'dish_visual', data: match });
+  }
+}
 
 // ─── Feast Intent Parser ──────────────────────────────────────────────────────
 
@@ -795,6 +910,9 @@ async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
   // Parse basic intent for address/budget
   const intent = parseIntent(message)!;
   activeSession.intent = intent;
+
+  // Emit dish visual for infographic
+  emitDishVisual(message, (feastOrders && feastOrders.length > 0 && feastOrders[0].items.length > 0) ? feastOrders[0].items[0].name : undefined);
 
   try {
     // ── Step 1: Resolve Address (shared) ──
@@ -1050,6 +1168,24 @@ async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
       let taxes = 0;
       let paymentMethod = 'Cash on Delivery';
 
+      // Try the dedicated get_payment_options tool first.
+      // Feast places multiple orders back-to-back without per-order user interaction,
+      // so prefer Cash over UPI intent flows that require the user's UPI app.
+      try {
+        const paymentResult = await mcpClient.getPaymentOptions(address.id);
+        const options = parsePaymentOptions(paymentResult);
+        const cashOption = options.find(o => o.type === 'Cash');
+        if (cashOption) {
+          paymentMethod = cashOption.name;
+        } else if (options.length > 0) {
+          paymentMethod = options[0].name;
+        }
+      } catch {
+        // Fallback to cart text parsing
+        const paymentMatch = cartStr.match(/payment\s*methods?\s*:\s*(.+?)(?:\n|$|Cart widget)/i);
+        if (paymentMatch) paymentMethod = paymentMatch[1].trim();
+      }
+
       const toPayMatch = cartStr.match(/(?:to pay|grand total|order total)[:\s]*₹?\s*([\d,.]+)/i);
       if (toPayMatch) toPay = parseFloat(toPayMatch[1].replace(',', ''));
 
@@ -1061,9 +1197,6 @@ async function runFeastPipeline(message: string, feastOrders: FeastOrder[]) {
 
       const taxMatch = cartStr.match(/tax(?:es)?\s*(?:&\s*charges?)?[:\s]*₹?\s*([\d,.]+)/i);
       if (taxMatch) taxes = parseFloat(taxMatch[1].replace(',', ''));
-
-      const paymentMatch = cartStr.match(/payment\s*methods?\s*:\s*(.+?)(?:\n|$|Cart widget)/i);
-      if (paymentMatch) paymentMethod = paymentMatch[1].trim();
 
       // Coupon discount — matches both "discount: -₹29" and "Coupon (CODE): -₹29"
       const discountMatch = cartStr.match(/(?:discount|coupon\s*\([^)]*\))[:\s]*-?₹?\s*([\d,.]+)/i);
@@ -1259,6 +1392,17 @@ async function executeFeastAfterAP2() {
         const orderResult = await mcpClient.placeFoodOrder(addressId, fOrder.capturedCart?.paymentMethod);
         const resultStr = typeof orderResult === 'string' ? orderResult : JSON.stringify(orderResult);
 
+        // Check if the order actually failed
+        const lowerResult = resultStr.toLowerCase();
+        if (lowerResult.includes('failed') || lowerResult.includes('error') || lowerResult.includes('could not') ||
+            lowerResult.includes('unable') || lowerResult.includes('not placed') || lowerResult.includes('unsuccessful') ||
+            lowerResult.includes('rejected') || lowerResult.includes('denied') || lowerResult.includes('payment failed') ||
+            lowerResult.includes('not successful') || lowerResult.includes('try again') || lowerResult.includes('unsupported') ||
+            lowerResult.includes('invalid') || lowerResult.includes('not available') || lowerResult.includes('something went wrong') ||
+            lowerResult.includes('please use')) {
+          throw new Error(`Swiggy order failed: ${resultStr.substring(0, 500)}`);
+        }
+
         const orderIdMatch = resultStr.match(/order\s*(?:id|#|number)[:\s]*([A-Za-z0-9-]+)/i);
         fOrder.orderId = orderIdMatch ? orderIdMatch[1] : `FEAST-${Date.now()}`;
         fOrder.status = 'placed';
@@ -1380,6 +1524,51 @@ async function executeFeastAfterAP2() {
   }
 }
 
+function parseCartDescription(cartStr: string): Cart {
+  const items: Array<{ itemId: string; name: string; price: number; quantity: number }> = [];
+  const lines = cartStr.split('\n');
+  for (const line of lines) {
+    const itemMatch = line.match(/^\s*[-•]\s*(.+?)\s*—\s*₹\s*([\d,.]+)\s*(?:\(ID:\s*([^)]+)\))?(?:\s*x\s*(\d+))?/i);
+    if (itemMatch) {
+      const name = itemMatch[1].trim();
+      const unitPrice = parseFloat(itemMatch[2].replace(',', ''));
+      const id = itemMatch[3] ? itemMatch[3].trim() : '';
+      const quantity = itemMatch[4] ? parseInt(itemMatch[4], 10) : 1;
+      items.push({
+        itemId: id,
+        name,
+        price: unitPrice,
+        quantity,
+      });
+    }
+  }
+
+  let subtotal = 0;
+  let deliveryFee = 0;
+  let taxes = 0;
+  let total = 0;
+
+  const subtotalMatch = cartStr.match(/item total[:\s]*₹?\s*([\d,.]+)/i);
+  if (subtotalMatch) subtotal = parseFloat(subtotalMatch[1].replace(',', ''));
+
+  const deliveryMatch = cartStr.match(/delivery(?: fee)?[:\s]*₹?\s*([\d,.]+)/i);
+  if (deliveryMatch) deliveryFee = parseFloat(deliveryMatch[1].replace(',', ''));
+
+  const taxesMatch = cartStr.match(/(?:taxes & charges|taxes|charges)[:\s]*₹?\s*([\d,.]+)/i);
+  if (taxesMatch) taxes = parseFloat(taxesMatch[1].replace(',', ''));
+
+  const totalMatch = cartStr.match(/(?:to pay|grand total|order total|(?<![Ii]tem\s)\btotal\b)[:\s]*₹?\s*([\d,.]+)/i);
+  if (totalMatch) total = parseFloat(totalMatch[1].replace(',', ''));
+
+  return {
+    items,
+    subtotal,
+    deliveryFee,
+    taxes,
+    total,
+  };
+}
+
 // ─── Pipeline: MCP-based ordering flow ────────────────────────────────────────
 
 async function runMCPPipeline(message: string) {
@@ -1403,6 +1592,11 @@ async function runMCPPipeline(message: string) {
   // 1. Parse Intent
   const intent = parseIntent(message)!;
   activeSession.intent = intent;
+
+  // Emit dish visual for infographic
+  // Note: no placeholder dish visual here — the real item image is emitted
+  // from the cart response (update_food_cart structuredContent) once the item
+  // is added to the cart.
   emitLog('info', 'agent', `Intent: ${intent.specificItem || 'any item'}${intent.specificRestaurant ? ` from ${intent.specificRestaurant}` : ''}, budget ₹${intent.budget}, ${intent.vegetarianOnly ? 'veg only' : 'any cuisine'}`);
   emitDomainEvent('intent_parsed', intent);
 
@@ -1626,10 +1820,22 @@ async function runMCPPipeline(message: string) {
     const itemNames = itemsToSearch.map(i => i.name).join(', ');
     emitLog('info', 'mcp', `Searching menu for "${itemNames}"${intent.specificRestaurant ? ` at ${selectedRestaurant.name}` : ''}...`);
 
-    // Fetch full menu once for all items
+    // Fetch full menu once for all items (handling paginated MCP responses)
     emitLog('info', 'mcp', `Fetching full menu for ${selectedRestaurant.name}...`);
-    const fullMenu = await mcpClient.getRestaurantMenu(selectedRestaurant.id, address.id);
-    const fullMenuStr = typeof fullMenu === 'string' ? fullMenu : JSON.stringify(fullMenu);
+    let fullMenuStr = '';
+    let currentPage = 1;
+    while (currentPage <= 15) { // Safety cap to avoid infinite loops
+      const pageMenu = await mcpClient.getRestaurantMenu(selectedRestaurant.id, address.id, currentPage);
+      const pageStr = typeof pageMenu === 'string' ? pageMenu : JSON.stringify(pageMenu);
+      fullMenuStr += pageStr + '\n';
+      
+      const nextPageMatch = pageStr.match(/Use page=(\d+) for more/i);
+      if (nextPageMatch) {
+        currentPage = parseInt(nextPageMatch[1], 10);
+      } else {
+        break;
+      }
+    }
 
     // Validate restaurant menu against vegetarian constraints
     validateRestaurantForVeg(selectedRestaurant.name, fullMenuStr, directives);
@@ -1643,7 +1849,9 @@ async function runMCPPipeline(message: string) {
         .replace(/[''".,!?]/g, '')  // strip stray punctuation before matching
         .replace(/biriyani/g, 'biryani')
         .replace(/\b(idlis?|idlys?)\b/g, 'idli');
-      const searchTerms = normalizeSpellings(query).split(/\s+/);
+      const searchTerms = normalizeSpellings(query).split(/\s+/)
+        .map(t => t.trim())
+        .filter(t => t.length > 0 && !['in', 'to', 'for', 'with', 'and', 'or', 'of', 'from', 'a', 'an', 'the', 'my', 'your', 'minutes', 'mins', 'min', 'hour', 'hours', 'hrs', 'hr'].includes(t));
       const isIdliQuery = searchTerms.some(t => t.includes('idli'));
       
       for (let i = 0; i < lines.length; i++) {
@@ -1654,7 +1862,16 @@ async function runMCPPipeline(message: string) {
           const normalizedName = normalizeSpellings(rawName);
           const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
           const hasVariants = /Variants?\s*\(/i.test(nextLine);
-          let score = searchTerms.filter(t => normalizedName.includes(t)).length;
+          
+          let score = 0;
+          for (const t of searchTerms) {
+            const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(`\\b${escaped}`, 'i');
+            if (regex.test(normalizedName)) {
+              score += 1;
+            }
+          }
+
           if (/\[Regular\]|\[Small\]|\[Default\]|\[Single\]/i.test(rawName)) score += 2;
           if (hasVariants) score -= 0.5;
           
@@ -1768,6 +1985,23 @@ async function runMCPPipeline(message: string) {
       throw new Error(`Failed to add items to cart — items may require variant/addon selection. Try a different item.`);
     }
     emitDomainEvent('cart_updated', { raw: cartResult });
+
+    // The cart response's structuredContent carries the real item imageUrl —
+    // swap the keyword-matched placeholder visual for the actual dish photo.
+    try {
+      const cartSC: any = mcpClient.lastStructuredContent;
+      const scItems = cartSC?.data?.items || cartSC?.items;
+      const realImage = Array.isArray(scItems) ? scItems.find((it: any) => it.imageUrl)?.imageUrl : null;
+      if (realImage && typeof realImage === 'string') {
+        // Swiggy serves Cloudinary URLs — request a high-res render, otherwise
+        // the default catalog thumbnail looks blurry as a full-bleed background
+        const highRes = realImage.replace('/image/upload/', '/image/upload/fl_lossy,f_auto,q_auto:best,w_1600/');
+        broadcast({
+          type: 'dish_visual',
+          data: { imageUrl: highRes, dishName: foundMenuItems[0]?.name || activeSession.selectedItem?.name || 'Your order' },
+        });
+      }
+    } catch (_) {}
 
     // 6. Fetch pre-coupon cart data for baseline totals
     let preCouponCartStr = '';
@@ -1918,58 +2152,98 @@ async function runMCPPipeline(message: string) {
     let itemTotal = combinedPrice;
     let hasItemTotal = false;
 
-    // Extract available payment methods from cart response
-    // MCP returns plain text like: "Payment methods: Cash on Delivery"
+    // Extract available payment methods via the dedicated get_payment_options tool
     let paymentMethod: string | null = null;
-    
-    // Try plain text format first
-    const plainTextMatch = finalCartStr.match(/payment\s*methods?\s*:\s*(.+?)(?:\n|$|Cart widget)/i);
-    if (plainTextMatch) {
-      const methodsText = plainTextMatch[1].trim();
-      const methods = methodsText.split(/,\s*/).map(m => m.trim()).filter(Boolean);
-      if (methods.length > 0) {
-        paymentMethod = methods[0];
-        emitLog('info', 'agent', `Available payment methods: ${methods.join(', ')}. Using: ${paymentMethod}`);
+    let availablePaymentMethods: PaymentOption[] = [];
+
+    try {
+      const paymentResult = await mcpClient.getPaymentOptions(activeSession.addressId || undefined);
+      console.log('[DEBUG] get_payment_options result:', typeof paymentResult === 'string' ? paymentResult : JSON.stringify(paymentResult));
+      availablePaymentMethods = parsePaymentOptions(paymentResult);
+      if (availablePaymentMethods.length > 0) {
+        emitLog('info', 'agent', `💳 Payment options: ${availablePaymentMethods.map(m => m.name).join(', ')}`);
       }
+    } catch (err) {
+      console.log('[DEBUG] get_payment_options not available, falling back to cart text parsing:', err);
     }
-    
-    // Fallback: try JSON array format
-    if (!paymentMethod) {
-      const jsonMatch = finalCartStr.match(/availablePaymentMethods[":\s]*\[([^\]]+)\]/i);
-      if (jsonMatch) {
-        const methods = jsonMatch[1].match(/"([^"]+)"/g);
-        if (methods && methods.length > 0) {
-          paymentMethod = methods[0].replace(/"/g, '');
-          emitLog('info', 'agent', `Available payment methods: ${methods.map(m => m.replace(/"/g, '')).join(', ')}. Using: ${paymentMethod}`);
+
+    // Fallback: parse payment methods from cart text (legacy behavior)
+    if (availablePaymentMethods.length === 0) {
+      availablePaymentMethods = parsePaymentOptions(finalCartStr);
+    }
+
+    if (availablePaymentMethods.length === 0) {
+      availablePaymentMethods = [{ name: 'Cash on Delivery', type: 'Cash' }];
+      paymentMethod = 'Cash on Delivery';
+      emitLog('info', 'agent', 'Could not detect payment methods. Defaulting to Cash on Delivery.');
+    } else {
+      paymentMethod = availablePaymentMethods[0].name;
+      activeSession.intentApp = availablePaymentMethods[0].intentApp || null;
+      activeSession.generateUPIQR = availablePaymentMethods[0].type === 'QR';
+    }
+
+    // Scheduled orders can't use UPI/QR — those require the user to pay the
+    // moment the order is placed, which happens unattended after the wait.
+    // Restrict to Cash on Delivery and tell the user up front.
+    const schedTarget = activeSession.intent?.targetDeliveryTimeMin;
+    const isScheduledOrder = getEnableRealOrder() && !!schedTarget && schedTarget > (selectedRestaurant.deliveryTime || 30);
+    if (isScheduledOrder) {
+      const cashOption = availablePaymentMethods.find(o => o.type === 'Cash')
+        || { name: 'Cash on Delivery', type: 'Cash' as const };
+      availablePaymentMethods = [cashOption];
+      paymentMethod = cashOption.name;
+      activeSession.intentApp = null;
+      activeSession.generateUPIQR = false;
+      emitLog('info', 'agent', `⏰ This order will be scheduled (target delivery in ${schedTarget} min). Payment defaults to Cash on Delivery — UPI/QR needs immediate payment and isn't available for scheduled orders.`);
+    }
+
+    activeSession.paymentMethod = paymentMethod;
+    activeSession.availablePaymentMethods = availablePaymentMethods;
+
+    if (finalCartStr) {
+      try {
+        activeSession.cart = parseCartDescription(finalCartStr);
+        if (activeSession.cart) {
+          // Keep the correct parsed prices, but overwrite the item names with the matched menu items
+          // to prevent mock data (e.g. Dindigul Chicken Biryani) from showing.
+          activeSession.cart.items = foundMenuItems.map(i => ({
+            itemId: i.id,
+            name: i.name,
+            price: i.price,
+            quantity: i.quantity,
+          }));
+
+          cartTotal = activeSession.cart.total || combinedPrice;
+          itemTotal = activeSession.cart.subtotal || combinedPrice;
+          hasItemTotal = activeSession.cart.subtotal > 0;
+        }
+      } catch (err) {
+        console.error('[DEBUG] Failed to parse final cart string:', err);
+      }
+
+      // Fallback to regex if parsing failed or didn't extract item total
+      if (!hasItemTotal) {
+        // First try to find "To Pay" or "Grand Total"
+        const toPayMatch = finalCartStr.match(/(?:to pay|grand total|order total|new total)[:\s]*₹?\s*([\d,.]+)/i);
+        if (toPayMatch) {
+          cartTotal = parseFloat(toPayMatch[1].replace(',', ''));
+        } else {
+          // Fallback: look for "Total" that is NOT "Item Total"
+          const genericTotalMatch = finalCartStr.match(/(?<![Ii]tem\s)\btotal\b[:\s]*₹?\s*([\d,.]+)/i);
+          if (genericTotalMatch) cartTotal = parseFloat(genericTotalMatch[1].replace(',', ''));
+        }
+        
+        const itemTotalMatch = finalCartStr.match(/item total[:\s]*₹?\s*([\d,.]+)/i);
+        if (itemTotalMatch) {
+          itemTotal = parseFloat(itemTotalMatch[1].replace(',', ''));
+          hasItemTotal = true;
+        } else {
+          itemTotal = cartTotal + (activeSession.couponDiscount || 0); // fallback assumption
         }
       }
     }
-    
-    if (!paymentMethod) {
-      paymentMethod = 'Cash on Delivery'; // Swiggy MCP only supports COD anyway
-      emitLog('info', 'agent', 'Could not detect payment methods from cart. Defaulting to Cash on Delivery.');
-    }
-    activeSession.paymentMethod = paymentMethod;
 
-    if (finalCartStr) {
-      // First try to find "To Pay" or "Grand Total"
-      const toPayMatch = finalCartStr.match(/(?:to pay|grand total|order total|new total)[:\s]*₹?\s*([\d,.]+)/i);
-      if (toPayMatch) {
-        cartTotal = parseFloat(toPayMatch[1].replace(',', ''));
-      } else {
-        // Fallback: look for "Total" that is NOT "Item Total"
-        const genericTotalMatch = finalCartStr.match(/(?<!item\s)total[:\s]*₹?\s*([\d,.]+)/i);
-        if (genericTotalMatch) cartTotal = parseFloat(genericTotalMatch[1].replace(',', ''));
-      }
-      
-      const itemTotalMatch = finalCartStr.match(/item total[:\s]*₹?\s*([\d,.]+)/i);
-      if (itemTotalMatch) {
-        itemTotal = parseFloat(itemTotalMatch[1].replace(',', ''));
-        hasItemTotal = true;
-      } else {
-        itemTotal = cartTotal + (activeSession.couponDiscount || 0); // fallback assumption
-      }
-    }
+    activeSession.orderTotal = cartTotal;
 
     // 8. Request AP2 Authorization
     emitStateChange('requesting_ap2');
@@ -1991,9 +2265,17 @@ async function runMCPPipeline(message: string) {
       restaurant: selectedRestaurant.name,
       deliveryTime: selectedRestaurant.deliveryTime,
       paymentMethod: activeSession.paymentMethod || 'Swiggy Money',
+      availablePaymentMethods,
       coupon: activeSession.appliedCoupon,
       discount: discountAmount,
       toPay: cartTotal,
+      subtotal: activeSession.cart?.subtotal,
+      deliveryFee: activeSession.cart?.deliveryFee,
+      taxes: activeSession.cart?.taxes,
+      scheduled: isScheduledOrder,
+      paymentNote: isScheduledOrder
+        ? `Scheduled order (target delivery in ${schedTarget} min) — payment defaults to Cash on Delivery.`
+        : undefined,
     });
 
     emitLegacySession();
@@ -2031,6 +2313,9 @@ async function runRESTFallbackPipeline(message: string) {
 
   const intent = parseIntent(message)!;
   activeSession.intent = intent;
+
+  // Emit dish visual for infographic
+  emitDishVisual(message, intent.specificItem || intent.query);
   emitDomainEvent('intent_parsed', intent);
 
   if (!process.env.SWIGGY_SESSION) {
@@ -2152,14 +2437,17 @@ async function runRESTFallbackPipeline(message: string) {
       }
     }
 
+    const qty = intent.quantity || 1;
+    const finalPrice = itemDetails.price * qty;
+
     activeSession.selectedItem = {
       id: itemDetails.itemId,
-      name: itemDetails.itemName,
-      price: itemDetails.price,
+      name: qty > 1 ? `${qty}x ${itemDetails.itemName}` : itemDetails.itemName,
+      price: finalPrice,
       isVeg: itemDetails.healthy,
     };
 
-    emitLog('info', 'rest', `Selected: ${itemDetails.itemName} at ₹${itemDetails.price}`);
+    emitLog('info', 'rest', `Selected: ${itemDetails.itemName} at ₹${itemDetails.price} x${qty} (Total: ₹${finalPrice})`);
     emitDomainEvent('menu_loaded', {
       restaurant: bestRestaurant.restaurant,
       selectedItem: itemDetails.itemName,
@@ -2173,12 +2461,12 @@ async function runRESTFallbackPipeline(message: string) {
         itemId: itemDetails.itemId,
         name: itemDetails.itemName,
         price: itemDetails.price,
-        quantity: 1,
+        quantity: qty,
       }],
-      subtotal: itemDetails.price,
+      subtotal: finalPrice,
       deliveryFee: 0,
       taxes: 0,
-      total: itemDetails.price,
+      total: finalPrice,
     };
     emitDomainEvent('cart_updated', activeSession.cart);
 
@@ -2199,11 +2487,15 @@ async function runRESTFallbackPipeline(message: string) {
     emitLog('info', 'ap2', 'Dispatching Payment Authorization Request...');
     emitDomainEvent('ap2_required', {
       merchant: bestRestaurant.restaurant,
-      amount: itemDetails.price,
-      item: itemDetails.itemName,
+      amount: finalPrice,
+      item: qty > 1 ? `${qty}x ${itemDetails.itemName}` : itemDetails.itemName,
       restaurant: bestRestaurant.restaurant,
       deliveryTime: bestRestaurant.deliveryTime,
       paymentMethod: 'Swiggy Money',
+      subtotal: finalPrice,
+      deliveryFee: 0,
+      taxes: 0,
+      toPay: finalPrice,
     });
 
     emitLegacySession();
@@ -2228,23 +2520,42 @@ async function runRESTFallbackPipeline(message: string) {
 async function executeOrderAfterAP2() {
   const targetTime = activeSession.intent?.targetDeliveryTimeMin;
   const eta = activeSession.selectedRestaurant?.deliveryTime || 30;
+  console.log('[DEBUG] executeOrderAfterAP2 entered:', {
+    realOrder: getEnableRealOrder(),
+    targetTime,
+    eta,
+    addressId: activeSession.addressId,
+    paymentMethod: activeSession.paymentMethod,
+    intentApp: activeSession.intentApp,
+    generateUPIQR: activeSession.generateUPIQR,
+  });
   
   // Only schedule a wait if real orders are enabled — in cart-only mode,
   // items are already in the Swiggy cart from the pipeline, so waiting is pointless.
   const isRealOrder = getEnableRealOrder();
   
+  // UPI intent / QR payments require the user to pay the moment the order is
+  // placed, so a scheduled wait would just show the QR ~30+ min later with
+  // nobody watching. Place immediately instead.
+  const isInteractivePayment = !!activeSession.intentApp ||
+    activeSession.generateUPIQR ||
+    (activeSession.paymentMethod || '').toLowerCase().includes('upi') ||
+    (activeSession.paymentMethod || '').toLowerCase().includes('qr');
+
   try {
-    if (isRealOrder && targetTime && targetTime > eta) {
+    if (isRealOrder && targetTime && targetTime > eta && isInteractivePayment) {
+      emitLog('info', 'agent', `⚠️ UPI/QR payment must be completed right away — placing the order now instead of scheduling it (you asked for delivery in ${targetTime} min; restaurant ETA is ${eta} min). Use Cash on Delivery for scheduled orders.`);
+    } else if (isRealOrder && targetTime && targetTime > eta) {
       const waitTimeMin = targetTime - eta;
       const waitTimeMs = waitTimeMin * 60 * 1000;
-      
+
       scheduledOrderAbort = new AbortController();
       const signal = scheduledOrderAbort.signal;
-      
+
       emitStateChange('scheduling_order');
       emitLog('info', 'agent', `Order scheduled. Waiting ${waitTimeMin} min to place order (Target delivery in ${targetTime} min, Restaurant ETA is ${eta} min).`);
       emitDomainEvent('order_scheduled', { waitTimeMs, targetTime, eta, waitTimeMin });
-      
+
       await cancellableSleep(waitTimeMs, signal);
       scheduledOrderAbort = null;
     } else if (!isRealOrder && targetTime && targetTime > eta) {
@@ -2273,6 +2584,30 @@ async function executeOrderAfterAP2() {
         activeSession.orderEta = orderEta;
         activeSession.orderTotal = toPay;
 
+        const isUPI = activeSession.paymentMethod?.toLowerCase().includes('upi') || 
+                      !!activeSession.intentApp || 
+                      activeSession.generateUPIQR;
+        if (isUPI) {
+          emitStateChange('pending_payment');
+          emitLog('info', 'mcp', `[SIMULATION] Payment pending. Please complete payment inside your UPI app.`);
+          const mockUpiUrl = `upi://pay?pa=swiggymcp@icici&pn=Swiggy%20MCP&am=${toPay}&tr=SIM-${Date.now()}&cu=INR&tn=MealOS%20Checkout`;
+          emitDomainEvent('payment_pending', {
+            orderId: `SIM-ORD-${Date.now()}`,
+            paasId: `SIM-PAAS-${Date.now()}`,
+            paymentUrl: mockUpiUrl,
+            paymentMethod: activeSession.paymentMethod,
+            intentApp: activeSession.intentApp,
+            qrRequested: !!activeSession.generateUPIQR,
+          });
+
+          // Simulate polling for 10 seconds, then success
+          emitLog('info', 'mcp', `[SIMULATION] Polling payment status...`);
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          emitLog('info', 'mcp', `[SIMULATION] Polling payment status...`);
+          await new Promise(resolve => setTimeout(resolve, 5000));
+          emitLog('info', 'mcp', `[SIMULATION] UPI Payment Success! Confirming order...`);
+        }
+
         emitDomainEvent('cart_ready', {
           restaurant: activeSession.selectedRestaurant?.name || '',
           restaurantId: activeSession.selectedRestaurant?.id || '',
@@ -2293,19 +2628,42 @@ async function executeOrderAfterAP2() {
       } else {
         // ── Real order mode ──
         emitLog('info', 'mcp', 'Placing REAL order via MCP...');
-        const orderResult = await mcpClient.placeFoodOrder(addressId, activeSession.paymentMethod || 'Swiggy Money');
+        console.log('[DEBUG] Calling mcpClient.placeFoodOrder with:', {
+          addressId,
+          paymentMethod: activeSession.paymentMethod || 'Swiggy Money',
+          intentApp: activeSession.intentApp,
+          generateUPIQR: activeSession.generateUPIQR,
+          vpa: activeSession.vpa
+        });
+        const orderResult = await mcpClient.placeFoodOrder(
+          addressId,
+          activeSession.paymentMethod || 'Swiggy Money',
+          activeSession.intentApp || undefined,
+          activeSession.generateUPIQR || undefined,
+          activeSession.vpa || undefined
+        );
+        console.log('[DEBUG] mcpClient.placeFoodOrder returned:', orderResult);
 
         // Log the raw response regardless of type
         const rawResultStr = typeof orderResult === 'string' ? orderResult : JSON.stringify(orderResult, null, 2);
         console.log(`[place_food_order] RAW RESPONSE:`, rawResultStr);
         emitLog('info', 'mcp', `Order result: ${rawResultStr.substring(0, 800)}`);
 
+        // UPI/QR orders come back as PENDING_PAYMENT — that is the expected
+        // "waiting for user to pay" state, NOT a failure (the message contains
+        // phrases like "NOT placed yet" that would trip the failure check below).
+        const isPendingPayment = rawResultStr.includes('PENDING_PAYMENT') ||
+          (typeof orderResult === 'object' && orderResult?.status === 'PENDING_PAYMENT');
+
         // Check if the order actually failed
         const lowerResult = rawResultStr.toLowerCase();
-        if (lowerResult.includes('failed') || lowerResult.includes('error') || lowerResult.includes('could not') ||
+        if (!isPendingPayment && (
+            lowerResult.includes('failed') || lowerResult.includes('error') || lowerResult.includes('could not') ||
             lowerResult.includes('unable') || lowerResult.includes('not placed') || lowerResult.includes('unsuccessful') ||
             lowerResult.includes('rejected') || lowerResult.includes('denied') || lowerResult.includes('payment failed') ||
-            lowerResult.includes('not successful') || lowerResult.includes('try again')) {
+            lowerResult.includes('not successful') || lowerResult.includes('try again') || lowerResult.includes('unsupported') ||
+            lowerResult.includes('invalid') || lowerResult.includes('not available') || lowerResult.includes('something went wrong') ||
+            lowerResult.includes('please use'))) {
           throw new Error(`Swiggy order failed: ${rawResultStr.substring(0, 500)}`);
         }
 
@@ -2313,29 +2671,167 @@ async function executeOrderAfterAP2() {
         let orderId = `MCP-${Date.now()}`;
         let orderEta = activeSession.selectedRestaurant?.deliveryTime || 30;
         let orderTotal = activeSession.selectedItem?.price || 0;
+        let paasId = '';
+        let paymentUrl = '';
+        let cartId = '';
+        let orderLat: number | undefined;
+        let orderLng: number | undefined;
+
+        // Prefer machine-readable fields from MCP structuredContent — the text
+        // reply doesn't include orderId/paasId/cartId/lat/lng for UPI orders,
+        // and confirm_order requires them to be echoed back.
+        const sc: any = mcpClient.lastStructuredContent;
+        if (sc) {
+          const scData = sc.data && typeof sc.data === 'object' ? sc.data : sc;
+          orderId = scData.orderId || scData.order_id || orderId;
+          paasId = scData.paasId || scData.paas_id || scData.transactionId || '';
+          cartId = scData.cartId || scData.cart_id || '';
+          // Prefer the raw UPI intent URI — scanning it opens any UPI app directly
+          paymentUrl = scData.upiIntentUrl || scData.paymentLink || scData.paymentUrl || scData.deeplink || scData.bridgeUrl || scData.qrLink || '';
+          if (scData.lat !== undefined) orderLat = Number(scData.lat);
+          if (scData.lng !== undefined) orderLng = Number(scData.lng);
+          if (scData.total || scData.amount) orderTotal = scData.total || scData.amount;
+        }
 
         if (typeof orderResult === 'string') {
           const idMatch = orderResult.match(/order\s*(?:id|ID|#)[:\s]*([A-Za-z0-9-]+)/i);
-          if (idMatch) orderId = idMatch[1];
+          if (idMatch && orderId.startsWith('MCP-')) orderId = idMatch[1];
           const etaMatch = orderResult.match(/(\d+)\s*min/i);
           if (etaMatch) orderEta = parseInt(etaMatch[1]);
           const totalMatch = orderResult.match(/(?:total|amount)[:\s]*₹?\s*([\d,.]+)/i);
           if (totalMatch) orderTotal = parseFloat(totalMatch[1].replace(',', ''));
-        } else if (orderResult?.orderId) {
-          orderId = orderResult.orderId;
+          const paasMatch = orderResult.match(/(?:paasId|transactionId|paas_id)["':\s]+([A-Za-z0-9_-]{6,})/i);
+          if (paasMatch && !paasId) paasId = paasMatch[1];
+          // "💳 Payment link: https://mcp.swiggy.com/deeplink-redirect?link=..."
+          if (!paymentUrl) {
+            const linkMatch = orderResult.match(/payment\s*link[:\s]+(https?:\/\/[^\s"'<>)]+)/i)
+              || orderResult.match(/(https?:\/\/[^\s"'<>)]*deeplink[^\s"'<>)]*)/i);
+            if (linkMatch) paymentUrl = linkMatch[1];
+          }
+          const upiMatch = orderResult.match(/(upi:\/\/[^\s"'>]+)/i);
+          if (upiMatch) paymentUrl = upiMatch[1];
+        } else if (orderResult) {
+          orderId = orderResult.orderId || orderId;
           orderEta = orderResult.eta || orderEta;
           orderTotal = orderResult.total || orderTotal;
+          paasId = orderResult.paasId || paasId;
+          paymentUrl = orderResult.paymentUrl || paymentUrl;
         }
+        console.log('[DEBUG] Parsed order fields:', { orderId, paasId, cartId, paymentUrl: paymentUrl.substring(0, 80), orderLat, orderLng });
 
         activeSession.orderId = orderId;
         activeSession.orderEta = orderEta;
         activeSession.orderTotal = orderTotal;
+
+        const isUPI = activeSession.paymentMethod?.toLowerCase().includes('upi') || 
+                      !!activeSession.intentApp || 
+                      activeSession.generateUPIQR ||
+                      rawResultStr.includes('PENDING_PAYMENT') || 
+                      (typeof orderResult === 'object' && orderResult?.status === 'PENDING_PAYMENT');
+
+        if (isUPI) {
+          emitStateChange('pending_payment');
+          emitLog('info', 'mcp', `Payment pending. Please complete payment inside your UPI app.`);
+          emitDomainEvent('payment_pending', {
+            orderId,
+            paasId,
+            paymentUrl: paymentUrl || activeSession.intentApp || '',
+            paymentMethod: activeSession.paymentMethod,
+            intentApp: activeSession.intentApp,
+            qrRequested: !!activeSession.generateUPIQR,
+          });
+
+          // Start polling checkPaymentStatus in background
+          let paid = false;
+          const maxPolls = 60; // 5 mins
+          const intervalMs = 5000;
+          for (let poll = 0; poll < maxPolls; poll++) {
+            await new Promise(resolve => setTimeout(resolve, intervalMs));
+            emitLog('info', 'mcp', `Checking payment status... (${poll + 1}/${maxPolls})`);
+
+            try {
+              const statusResult = await mcpClient.checkPaymentStatus(paasId, orderId, addressId, cartId || undefined, orderLat, orderLng);
+              const statusStr = typeof statusResult === 'string' ? statusResult : JSON.stringify(statusResult);
+              console.log('[DEBUG] check_payment_status result:', statusStr);
+
+              // Response shape: { status: "pending"|"success"|"failed", terminal,
+              // isTerminalSuccess, isTerminalFailure, ... }. Never use plain
+              // substring matching here — "isTerminalSuccess":false contains
+              // the word SUCCESS and previously confirmed unpaid orders.
+              const statusObj: any = mcpClient.lastStructuredContent
+                || (typeof statusResult === 'object' && statusResult !== null ? statusResult : null);
+
+              // The status response echoes confirm_order's required fields — keep them fresh
+              if (statusObj) {
+                if (statusObj.cartId) cartId = String(statusObj.cartId);
+                if (statusObj.lat !== undefined) orderLat = Number(statusObj.lat);
+                if (statusObj.lng !== undefined) orderLng = Number(statusObj.lng);
+              }
+
+              let isPaid = false;
+              let isFailed = false;
+              if (statusObj && (statusObj.status !== undefined || statusObj.isTerminalSuccess !== undefined)) {
+                const statusVal = String(statusObj.status || '').toUpperCase();
+                isPaid = statusObj.isTerminalSuccess === true || statusVal === 'SUCCESS' || statusVal === 'PAID';
+                isFailed = statusObj.isTerminalFailure === true || statusVal === 'FAILED' || statusVal === 'FAILURE';
+              } else {
+                // Text fallback: only match an explicit status value, not field names
+                const upper = statusStr.toUpperCase();
+                isPaid = /"?STATUS"?\s*[:=]\s*"?(SUCCESS|PAID)\b/.test(upper) || /PAYMENT\s+(WAS\s+)?SUCCESSFUL/.test(upper);
+                isFailed = /"?STATUS"?\s*[:=]\s*"?(FAILED|FAILURE)\b/.test(upper) || /PAYMENT\s+FAILED/.test(upper);
+              }
+
+              if (isPaid) {
+                emitLog('info', 'mcp', `UPI Payment Success! Confirming order...`);
+                // Confirm the order
+                const confirmResult = await mcpClient.confirmOrder(
+                  orderId,
+                  addressId,
+                  orderLat ?? activeSession.selectedRestaurant?.latitude,
+                  orderLng ?? activeSession.selectedRestaurant?.longitude,
+                  cartId || undefined,
+                  paasId || undefined
+                );
+                console.log('[DEBUG] confirm_order result:', confirmResult);
+                paid = true;
+                break;
+              } else if (isFailed) {
+                emitLog('error', 'mcp', `UPI Payment Failed.`);
+                throw new Error('UPI payment failed at payment gateway');
+              }
+            } catch (err: any) {
+              emitLog('warn', 'mcp', `Payment status check failed: ${err.message}`);
+            }
+          }
+
+          if (!paid) {
+            // Confirm with failure status to clear Swiggy gateway state
+            try {
+              await mcpClient.confirmOrder(
+                orderId,
+                addressId,
+                orderLat ?? activeSession.selectedRestaurant?.latitude,
+                orderLng ?? activeSession.selectedRestaurant?.longitude,
+                cartId || undefined,
+                paasId || undefined
+              );
+            } catch (_) {}
+            throw new Error('UPI payment confirmation timed out after 5 minutes.');
+          }
+        }
 
         emitLog('info', 'mcp', `Order placed! ID: ${orderId}, ETA: ${orderEta} min`);
         emitDomainEvent('order_placed', {
           orderId,
           eta: orderEta,
           total: orderTotal,
+          restaurant: activeSession.selectedRestaurant?.name,
+          item: activeSession.selectedItem?.name,
+          subtotal: activeSession.cart?.subtotal,
+          deliveryFee: activeSession.cart?.deliveryFee,
+          taxes: activeSession.cart?.taxes,
+          coupon: activeSession.appliedCoupon,
+          discount: activeSession.couponDiscount,
         });
 
         // Track order
@@ -2366,6 +2862,13 @@ async function executeOrderAfterAP2() {
         orderId: activeSession.orderId,
         eta: activeSession.orderEta,
         total: activeSession.orderTotal,
+        restaurant: activeSession.selectedRestaurant?.name,
+        item: activeSession.selectedItem?.name,
+        subtotal: activeSession.cart?.subtotal,
+        deliveryFee: activeSession.cart?.deliveryFee,
+        taxes: activeSession.cart?.taxes,
+        coupon: activeSession.appliedCoupon,
+        discount: activeSession.couponDiscount,
       });
 
       emitStateChange('tracking');
@@ -2444,6 +2947,7 @@ async function executeOrderAfterAP2() {
       return;
     }
 
+    console.error('[AP2] executeOrderAfterAP2 failed:', err);
     activeSession.state = 'error';
     activeSession.error = err.message;
     emitStateChange('error');
@@ -2488,7 +2992,18 @@ app.get('/api/agent-stream', (req, res) => {
   // Send current state immediately
   emitLegacySession();
 
+  // Heartbeat keeps the connection alive through the Vite dev proxy,
+  // which otherwise drops idle SSE streams (client sees "SSE connection error").
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 15000);
+
   req.on('close', () => {
+    clearInterval(heartbeat);
     sseClients = sseClients.filter(c => c !== res);
   });
 });
@@ -2544,15 +3059,26 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
+
+
 // AP2 Authorization
 app.post('/api/ap2-authorize', async (req, res) => {
-  const { approve, imData } = req.body;
+  console.log('[DEBUG] POST /api/ap2-authorize received. current state:', activeSession.state, 'body:', req.body);
+  const { approve, imData, paymentOption } = req.body;
 
   if (activeSession.state !== 'requesting_ap2') {
+    console.log('[DEBUG] Rejecting ap2-authorize because activeSession.state is', activeSession.state);
     return res.status(400).json({ error: 'No active AP2 request' });
   }
 
   if (approve) {
+    if (paymentOption) {
+      activeSession.paymentMethod = paymentOption.name;
+      activeSession.intentApp = paymentOption.intentApp || null;
+      activeSession.generateUPIQR = paymentOption.type === 'QR';
+      activeSession.vpa = paymentOption.vpa || null;
+      emitLog('info', 'ap2', `Payment method authorized: ${paymentOption.name}`);
+    }
     res.json({ success: true, message: 'AP2 Authorization Granted.' });
     emitLog('info', 'ap2', 'Authorization GRANTED by user.');
 
@@ -2580,6 +3106,7 @@ app.post('/api/ap2-authorize', async (req, res) => {
         console.error('[Feast AP2] Post-approval error:', err);
       });
     } else {
+      console.log('[DEBUG] ap2-authorize routing to executeOrderAfterAP2');
       executeOrderAfterAP2().catch(err => {
         console.error('[AP2] Post-approval error:', err);
       });
@@ -2624,8 +3151,23 @@ app.get('/api/orders', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+// ─── Hero Images (directive-aware) ────────────────────────────────────────────
+
+app.get('/api/hero-images', async (req, res) => {
+  try {
+    const directives = await getAgentDirectives();
+    const vegOnly = isVegDirectiveActive(directives);
+    const filtered = vegOnly
+      ? HERO_IMAGES.filter(h => h.isVeg)
+      : HERO_IMAGES;
+    res.json({ images: filtered.map(h => h.image) });
+  } catch (err: any) {
+    res.json({ images: HERO_IMAGES.map(h => h.image) });
+  }
+});
 
 // ─── Order Tracking ───────────────────────────────────────────────────────────
+
 
 app.get('/api/track/:orderId?', async (req, res) => {
   try {
@@ -2663,6 +3205,10 @@ app.get('/api/track/:orderId?', async (req, res) => {
       else if (lower.includes('picked up') || lower.includes('picked-up')) { status = 'picked_up'; currentStep = 'picked_up'; }
       else if (lower.includes('preparing') || lower.includes('being prepared') || lower.includes('cooking')) { status = 'preparing'; currentStep = 'preparing'; }
       else if (lower.includes('confirmed') || lower.includes('placed')) { status = 'confirmed'; currentStep = 'confirmed'; }
+      else if (lower.includes('no tracking') || lower.includes('not found') || lower.includes('error') || lower.includes('fail') || lower.includes('invalid')) {
+        status = 'failed';
+        currentStep = 'failed';
+      }
 
       const etaMatch = trackResult.match(/(\d+)\s*min/i);
       if (etaMatch) eta = parseInt(etaMatch[1]);

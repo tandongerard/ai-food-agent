@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import Header from './components/Header';
 import HeroInput from './components/HeroInput';
@@ -18,6 +18,7 @@ import InstamartOrderHistory from './components/InstamartOrderHistory';
 import CouponSelector from './components/CouponSelector';
 import RestaurantSelector from './components/RestaurantSelector';
 import AgentChat from './components/AgentChat';
+import DishInfographic from './components/DishInfographic';
 import { MapPin, ChefHat, Search, Target, LayoutDashboard, Clock, History, FileText, ChevronRight, CheckCircle2, ChevronDown, CheckCircle, LogIn, AlertTriangle } from 'lucide-react';
 
 /* ─── Types ─── */
@@ -64,6 +65,15 @@ interface AP2Data {
   amount: number;
   deliveryTime: number;
   paymentMethod?: string;
+  availablePaymentMethods?: Array<{ name: string; type: 'UPI' | 'QR' | 'Cash'; intentApp?: string }>;
+  coupon?: string | null;
+  discount?: number;
+  toPay?: number;
+  subtotal?: number;
+  deliveryFee?: number;
+  taxes?: number;
+  scheduled?: boolean;
+  paymentNote?: string;
 }
 
 interface Coupon {
@@ -81,6 +91,11 @@ interface OrderData {
   item: string;
   amount: number;
   eta: number;
+  subtotal?: number;
+  deliveryFee?: number;
+  taxes?: number;
+  coupon?: string | null;
+  discount?: number;
 }
 
 interface CartReadyData {
@@ -139,6 +154,15 @@ const VERIFICATION_STEPS = [
   { label: 'Checkout executed via MCP', status: 'waiting' as const },
 ];
 
+const DEFAULT_HERO_IMAGES = [
+  '/hero/margherita_pizza.png',
+  '/hero/butter_paneer.png',
+  '/hero/masala_dosa.png',
+  '/hero/cappuccino.png',
+  '/hero/pad_thai.png',
+  '/hero/chicken_biryani.png',
+];
+
 /* ─── App ─── */
 const App: React.FC = () => {
   const [status, setStatus] = useState('idle');
@@ -154,7 +178,10 @@ const App: React.FC = () => {
   const [showAP2, setShowAP2] = useState(false);
   const [ap2Data, setAP2Data] = useState<AP2Data | null>(null);
   const [isApproving, setIsApproving] = useState(false);
-  const [verificationSteps, setVerificationSteps] = useState(VERIFICATION_STEPS);
+  const [paymentPendingInfo, setPaymentPendingInfo] = useState<any | null>(null);
+  const paymentPendingRef = useRef<any | null>(null);
+  useEffect(() => { paymentPendingRef.current = paymentPendingInfo; }, [paymentPendingInfo]);
+  const [verificationSteps, setVerificationSteps] = useState<Array<{ label: string; status: 'waiting' | 'processing' | 'success' }>>(VERIFICATION_STEPS);
   const [authenticated, setAuthenticated] = useState(false);
   const [showVariantError, setShowVariantError] = useState(false);
   const [blockedError, setBlockedError] = useState<string | null>(null);
@@ -192,12 +219,35 @@ const App: React.FC = () => {
   const [instamartTrackerData, setInstamartTrackerData] = useState<any>(null);
   const [showInstamartHistory, setShowInstamartHistory] = useState(false);
 
+  // Dish infographic state
+  const [dishVisualUrl, setDishVisualUrl] = useState<string | null>(null);
+  const [dishVisualName, setDishVisualName] = useState<string | null>(null);
+  const [heroImages, setHeroImages] = useState<string[]>([]);
+
+  // Hero carousel state
+  const [currentImageIdx, setCurrentImageIdx] = useState(0);
+  const activeHeroImages = heroImages.length > 0 ? heroImages : DEFAULT_HERO_IMAGES;
+
   const isActive = status !== 'idle';
   const isPipeline = isActive && !showTracking;
+
+  useEffect(() => {
+    if (isActive || activeHeroImages.length <= 1) return;
+    const interval = setInterval(() => {
+      setCurrentImageIdx(prev => (prev + 1) % activeHeroImages.length);
+    }, 6000);
+    return () => clearInterval(interval);
+  }, [isActive, activeHeroImages.length]);
 
   /* ─── Auth check ─── */
   const checkAuth = useCallback(async () => {
     try {
+      // Fetch directive-aware hero images regardless of auth
+      fetch('/api/hero-images').then(r => r.json()).then(d => {
+        console.log('[App] Initial mount hero images fetch:', d.images);
+        if (d.images && Array.isArray(d.images)) setHeroImages(d.images);
+      }).catch(err => console.error('[App] Error in initial mount hero images fetch:', err));
+
       const res = await fetch('/api/auth/status');
       const data = await res.json();
       setAuthenticated(data.authenticated);
@@ -279,6 +329,20 @@ const App: React.FC = () => {
     return () => eventSource.close();
   }, []);
 
+  /* ─── AP2 Verification Ceremony Animation ─── */
+  const runVerificationAnimation = useCallback(async () => {
+    const steps = VERIFICATION_STEPS.map(s => ({ ...s } as { label: string; status: 'waiting' | 'processing' | 'success' }));
+    setVerificationSteps([...steps]);
+    for (let i = 0; i < steps.length; i++) {
+      steps[i] = { ...steps[i], status: 'processing' };
+      setVerificationSteps([...steps]);
+      await new Promise(r => setTimeout(r, 800));
+      steps[i] = { ...steps[i], status: 'success' };
+      setVerificationSteps([...steps]);
+      await new Promise(r => setTimeout(r, 300));
+    }
+  }, []);
+
   /* ─── SSE Event Handler ─── */
   const handleSSEEvent = useCallback((data: any) => {
     if (data.type) {
@@ -337,6 +401,20 @@ const App: React.FC = () => {
           setAddressLabel(data.data?.label);
           break;
 
+        case 'dish_visual':
+          if (data.data?.imageUrl) {
+            // Preload so the crossfade only starts once the image is ready
+            const url = data.data.imageUrl;
+            const dishName = data.data.dishName || null;
+            const img = new Image();
+            img.onload = () => {
+              setDishVisualUrl(url);
+              setDishVisualName(dishName);
+            };
+            img.src = url;
+          }
+          break;
+
         case 'restaurant_found':
           setSelectedRestaurant(prev => prev || data.data);
           break;
@@ -370,8 +448,21 @@ const App: React.FC = () => {
           }
           break;
 
-        case 'ap2_required':
-          setAP2Data(data.data);
+        case 'ap2_required': {
+          const ap2Payload = data.data;
+          setPaymentPendingInfo(null);
+          // Give the dish image card a moment on screen before the modal covers it
+          setTimeout(() => {
+            setAP2Data(ap2Payload);
+            setShowAP2(true);
+          }, 3000);
+          break;
+        }
+
+        case 'payment_pending':
+          setIsApproving(false);
+          setPaymentPendingInfo(data.data);
+          // Reopen the modal — 'placing_order' state change closes it before this arrives
           setShowAP2(true);
           break;
 
@@ -384,6 +475,7 @@ const App: React.FC = () => {
           setStatus('idle');
           setShowAP2(false);
           setIsApproving(false);
+          setPaymentPendingInfo(null);
           setShowTracking(false);
           setShowCartSummary(false);
           // Reset feast state on cancel
@@ -401,16 +493,36 @@ const App: React.FC = () => {
           setShowCartSummary(true);
           break;
 
-        case 'order_placed':
+        case 'order_placed': {
           setOrders(prev => [data.data, ...prev]);
-          setOrderData({
-            orderId: data.data?.orderId || '',
-            restaurant: selectedRestaurant?.name || data.data?.restaurant || '',
-            item: ap2Data?.item || data.data?.item || '',
-            amount: data.data?.total || ap2Data?.amount || 0,
-            eta: data.data?.eta || selectedRestaurant?.deliveryTime || 30,
-          });
+          const finishOrderPlaced = () => {
+            setShowAP2(false);
+            setIsApproving(false);
+            setPaymentPendingInfo(null);
+            setOrderData({
+              orderId: data.data?.orderId || '',
+              restaurant: selectedRestaurant?.name || data.data?.restaurant || '',
+              item: ap2Data?.item || data.data?.item || '',
+              amount: data.data?.total || ap2Data?.amount || 0,
+              eta: data.data?.eta || selectedRestaurant?.deliveryTime || 30,
+              subtotal: data.data?.subtotal,
+              deliveryFee: data.data?.deliveryFee,
+              taxes: data.data?.taxes,
+              coupon: data.data?.coupon,
+              discount: data.data?.discount,
+            });
+          };
+          if (paymentPendingRef.current) {
+            // QR/UPI flow: payment just succeeded — run the AP2 verification
+            // ceremony now, then reveal the success screen.
+            setPaymentPendingInfo(null);
+            setIsApproving(true);
+            runVerificationAnimation().then(finishOrderPlaced);
+          } else {
+            finishOrderPlaced();
+          }
           break;
+        }
 
         // ─── Feast Events ───
         case 'feast_started':
@@ -562,6 +674,8 @@ const App: React.FC = () => {
     setScheduleInfo(null);
     setShowAP2(false);
     setIsApproving(false);
+    setDishVisualUrl(null);
+    setDishVisualName(null);
     setVerificationSteps(VERIFICATION_STEPS);
     setShowCoupons(false);
     setCoupons([]);
@@ -570,6 +684,8 @@ const App: React.FC = () => {
     setOrderData(null);
     setShowCartSummary(false);
     setCartReadyData(null);
+    setDishVisualUrl(null);
+    setDishVisualName(null);
     // Reset feast state
     setFeastAP2Orders(null);
     setShowFeastSummary(false);
@@ -600,8 +716,9 @@ const App: React.FC = () => {
   };
 
   /* ─── AP2 ─── */
-  const handleAP2Approve = async () => {
+  const handleAP2Approve = async (selectedPaymentOption?: any) => {
     setIsApproving(true);
+    setPaymentPendingInfo(null);
 
     // Initialize feast tracker if this is a feast order
     if (feastAP2Orders && feastAP2Orders.length > 1) {
@@ -616,20 +733,26 @@ const App: React.FC = () => {
       })));
     }
 
-    const steps = [...VERIFICATION_STEPS];
-    for (let i = 0; i < steps.length; i++) {
-      steps[i] = { ...steps[i], status: 'processing' };
-      setVerificationSteps([...steps]);
-      await new Promise(r => setTimeout(r, 800));
-      steps[i] = { ...steps[i], status: 'success' };
-      setVerificationSteps([...steps]);
-      await new Promise(r => setTimeout(r, 300));
+    const isPayFirst = selectedPaymentOption?.type === 'QR' || selectedPaymentOption?.type === 'UPI';
+    if (isPayFirst) {
+      // Payment-first flow: get the QR / UPI intent on screen as fast as
+      // possible. The AP2 verification ceremony runs after payment succeeds.
+      setVerificationSteps([{
+        label: selectedPaymentOption.type === 'QR' ? 'Generating payment QR…' : 'Preparing UPI payment…',
+        status: 'processing',
+      }]);
+    } else {
+      await runVerificationAnimation();
     }
     try {
       await fetch('/api/ap2-authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approve: true, imData: instamartAP2Data }),
+        body: JSON.stringify({
+          approve: true,
+          imData: instamartAP2Data,
+          paymentOption: selectedPaymentOption
+        }),
       });
     } catch {}
   };
@@ -709,6 +832,8 @@ const App: React.FC = () => {
     setScheduleInfo(null);
     setCoupons([]);
     setCouponResult(null);
+    setDishVisualUrl(null);
+    setDishVisualName(null);
     // Reset feast state
     setFeastAP2Orders(null);
     setShowFeastSummary(false);
@@ -729,6 +854,37 @@ const App: React.FC = () => {
     <div className="min-h-screen bg-background relative text-on-surface overflow-hidden">
       <div className="mesh-gradient" />
 
+      {/* ─── Global Full-Page Hero Background Image Carousel ─── */}
+      <div className="fixed inset-0 overflow-hidden pointer-events-none z-0">
+        <AnimatePresence mode="sync">
+          <motion.div
+            key={currentImageIdx}
+            className="absolute inset-0"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 0.18 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 1.5, ease: 'easeInOut' }}
+          >
+            <motion.img
+              src={activeHeroImages[currentImageIdx]}
+              alt=""
+              className="w-full h-full object-cover"
+              animate={{
+                scale: [1.08, 1],
+                x: [currentImageIdx % 2 === 0 ? 15 : -15, 0],
+                y: [currentImageIdx % 2 === 0 ? -10 : 10, 0],
+              }}
+              transition={{
+                duration: 12,
+                ease: 'easeInOut',
+              }}
+            />
+          </motion.div>
+        </AnimatePresence>
+        {/* Dark overlay to keep text readable */}
+        <div className="absolute inset-0 bg-gradient-to-b from-[var(--bg-void)]/60 via-[var(--bg-void)]/40 to-[var(--bg-void)]/80 z-10" />
+      </div>
+
       <Header
         status={status}
         orderCount={orders.filter(o => o.restaurant !== 'Instamart').length}
@@ -745,9 +901,15 @@ const App: React.FC = () => {
       <main className="pt-24 px-8 h-screen flex gap-6 pb-20 z-10">
         {/* Left Panel: Conversational UI */}
         <section className={`transition-all duration-500 ease-in-out flex-col h-full relative ${isActive ? 'w-full md:w-[400px] lg:w-[450px] flex shrink-0' : 'w-full flex max-w-4xl mx-auto'}`}>
-          <div className="glass-panel rounded-3xl flex-1 flex flex-col p-8 overflow-hidden shadow-2xl">
-            {!showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker ? (
-              <HeroInput onSend={handleSend} isActive={false} />
+          <div className={`${isActive ? 'glass-panel shadow-2xl' : 'glass-panel-landing shadow-md'} rounded-3xl flex-1 flex flex-col p-8 overflow-hidden`}>
+            {!isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker ? (
+              <HeroInput 
+                onSend={handleSend} 
+                isActive={false} 
+                heroImages={activeHeroImages} 
+                currentImageIdx={currentImageIdx}
+                setCurrentImageIdx={setCurrentImageIdx}
+              />
             ) : (
               <div className="flex-1 flex flex-col overflow-hidden gap-4">
                 <div className="flex-1 overflow-y-auto scrollbar-hide p-4 bg-black/20 rounded-2xl border border-white/5">
@@ -765,9 +927,58 @@ const App: React.FC = () => {
 
         {/* Right Panel: HUD & Cart */}
         {isActive && (
-          <aside className="flex-1 flex flex-col gap-6 h-full overflow-y-auto scrollbar-hide pb-20 animate-fade-in">
+          <aside className="flex-1 flex flex-col h-full overflow-hidden animate-fade-in relative">
+            {/* ─── Dish Visual Background (cinematic blur) ─── */}
+            <AnimatePresence>
+              {isActive && dishVisualUrl && (
+                <motion.div
+                  key={dishVisualUrl}
+                  initial={{ opacity: 0, scale: 1.04 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 1.5, ease: "easeInOut" }}
+                  className="absolute inset-0 z-0 overflow-hidden rounded-3xl pointer-events-none"
+                  style={{
+                    backgroundImage: `linear-gradient(to top, rgba(6, 8, 13, 1) 0%, rgba(6, 8, 13, 0.75) 40%, rgba(6, 8, 13, 0.2) 100%), url('${dishVisualUrl}')`,
+                    backgroundSize: 'cover',
+                    backgroundPosition: 'center',
+                    backgroundRepeat: 'no-repeat',
+                  }}
+                />
+              )}
+            </AnimatePresence>
+
+            {/* ─── Pipeline Content (overlaid on visual) ─── */}
+            <div className="relative z-10 flex flex-col gap-6 h-full overflow-y-auto scrollbar-hide pb-20">
+            {/* ─── Dish Image Card (real item photo from the Swiggy cart) ─── */}
+            <AnimatePresence>
+              {isPipeline && dishVisualUrl && !showTracking && !showCartSummary && (
+                <motion.div
+                  key={dishVisualUrl}
+                  initial={{ opacity: 0, y: 20, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  transition={{ duration: 0.9, ease: [0.22, 1, 0.36, 1] }}
+                  className="glass-panel rounded-3xl overflow-hidden shadow-2xl relative shrink-0"
+                >
+                  <img
+                    src={dishVisualUrl}
+                    alt={dishVisualName || 'Your order'}
+                    className="w-full h-48 object-cover"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent pointer-events-none" />
+                  {dishVisualName && (
+                    <div className="absolute bottom-3 left-4 right-4">
+                      <span className="text-white font-bold text-base drop-shadow-lg">{dishVisualName}</span>
+                      <span className="block text-[10px] text-white/70 uppercase tracking-wider mt-0.5">Added to cart</span>
+                    </div>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
             {isPipeline && !showTracking && !showCartSummary && !showFeastSummary && !showFeastTracker && !instamartCart && !showInstamartTracker && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <AgentTimeline
                   userQuery={userQuery}
                   currentState={status}
@@ -783,7 +994,7 @@ const App: React.FC = () => {
             )}
 
             {showCartSummary && cartReadyData && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <CartSummary
                   restaurant={cartReadyData.restaurant}
                   deliveryTime={cartReadyData.deliveryTime}
@@ -800,41 +1011,47 @@ const App: React.FC = () => {
             )}
 
             {showFeastSummary && feastCartOrders.length > 0 && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <FeastSummary orders={feastCartOrders} grandTotal={feastGrandTotal} onNewOrder={handleNewOrder} />
               </div>
             )}
 
             {showFeastTracker && feastTrackerOrders.length > 0 && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <FeastTracker orders={feastTrackerOrders} grandTotal={feastGrandTotal} alignedEta={feastAlignedEta} onNewOrder={handleNewOrder} />
               </div>
             )}
 
             {instamartCart && !showInstamartTracker && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <InstamartSummary cart={instamartCart} onNewOrder={handleNewOrder} />
               </div>
             )}
 
             {showInstamartTracker && instamartTrackerData && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <InstamartTracker order={instamartTrackerData} onNewOrder={handleNewOrder} />
               </div>
             )}
 
             {showTracking && orderData && (
-              <div className="glass-panel rounded-3xl p-6 shadow-2xl">
+              <div className="glass-panel rounded-3xl p-6 shadow-2xl bg-void/50 backdrop-blur-md">
                 <OrderTracking
                   orderId={orderData.orderId}
                   restaurant={orderData.restaurant}
                   item={orderData.item}
                   amount={orderData.amount}
                   eta={orderData.eta}
+                  subtotal={orderData.subtotal}
+                  deliveryFee={orderData.deliveryFee}
+                  taxes={orderData.taxes}
+                  coupon={orderData.coupon}
+                  discount={orderData.discount}
                   onNewOrder={handleNewOrder}
                 />
               </div>
             )}
+            </div>
           </aside>
         )}
       </main>
@@ -865,6 +1082,19 @@ const App: React.FC = () => {
         isOpen={showProfile} 
         onClose={() => setShowProfile(false)} 
         onLiveFireToggle={(enable) => setIsLiveFire(enable)}
+        onSaveDirectives={() => {
+          console.log('[App] onSaveDirectives triggered. Refetching hero images...');
+          fetch('/api/hero-images')
+            .then(r => r.json())
+            .then(d => {
+              console.log('[App] Refetched hero images successfully:', d.images);
+              if (d.images && Array.isArray(d.images)) {
+                setHeroImages(d.images);
+                setCurrentImageIdx(0);
+              }
+            })
+            .catch(err => console.error('[App] Error refetching hero images:', err));
+        }}
       />
 
       {/* AI Pulse Orb */}
@@ -885,6 +1115,12 @@ const App: React.FC = () => {
           discount={ap2Data?.discount}
           toPay={ap2Data?.toPay}
           paymentMethod={ap2Data?.paymentMethod}
+          availablePaymentMethods={ap2Data?.availablePaymentMethods}
+          paymentNote={ap2Data?.paymentNote}
+          paymentPendingInfo={paymentPendingInfo}
+          subtotal={ap2Data?.subtotal}
+          deliveryFee={ap2Data?.deliveryFee}
+          taxes={ap2Data?.taxes}
           feastOrders={feastAP2Orders || undefined}
           grandTotal={feastGrandTotal || undefined}
           alignedEta={feastAlignedEta || undefined}

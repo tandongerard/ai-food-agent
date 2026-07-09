@@ -40,6 +40,8 @@ export interface Restaurant {
   cloudinaryImageId?: string;
   areaName?: string;
   sla?: Record<string, unknown>;
+  latitude?: number;
+  longitude?: number;
 }
 
 export interface MenuItem {
@@ -98,6 +100,83 @@ export interface OrderDetails extends OrderSummary {
   deliveryAddress: string;
   paymentMethod: string;
   eta?: number;
+}
+
+export interface PaymentOption {
+  name: string;
+  type: 'UPI' | 'QR' | 'Cash';
+  intentApp?: string;
+}
+
+/**
+ * Parse the get_payment_options response into structured options.
+ * Handles the structured JSON shape (platforms.mobile/desktop, cod, allMethods)
+ * and the markdown text shape, e.g.:
+ *   - 📱 **Google Pay** _(`gpay://upi/`)_
+ *   - 💻 **Pay with QR** (scan QR)
+ *   - 💵 **Pay on delivery**
+ * For UPI apps, intentApp holds the app id that must be echoed byte-for-byte
+ * into place_food_order's intentApp argument.
+ */
+export function parsePaymentOptions(result: unknown): PaymentOption[] {
+  const options: PaymentOption[] = [];
+  const push = (name: string, type: PaymentOption['type'], intentApp?: string) => {
+    if (!name || options.some(o => o.name === name)) return;
+    options.push(intentApp ? { name, type, intentApp } : { name, type });
+  };
+  const classify = (name: string): PaymentOption['type'] => {
+    const lower = name.toLowerCase();
+    if (lower.includes('qr')) return 'QR';
+    if (lower.includes('cash') || lower.includes('delivery') || lower.includes('cod')) return 'Cash';
+    return 'UPI';
+  };
+
+  // Structured JSON shape per the tool schema
+  if (result && typeof result === 'object') {
+    const r = result as any;
+    const mobileMethods = r.platforms?.mobile?.methods;
+    if (Array.isArray(mobileMethods)) {
+      for (const m of mobileMethods) push(m.name || m.id, 'UPI', m.id);
+    }
+    const desktopMethods = r.platforms?.desktop?.methods;
+    if (Array.isArray(desktopMethods)) {
+      for (const m of desktopMethods) push(m.name || 'Pay with QR', 'QR');
+    }
+    if (r.cod) push(r.cod.name || 'Cash on Delivery', 'Cash');
+    if (options.length === 0 && Array.isArray(r.allMethods)) {
+      for (const m of r.allMethods) {
+        const name = typeof m === 'string' ? m : (m.name || m.id || '');
+        const type = classify(name);
+        push(name, type, type === 'UPI' && typeof m === 'object' ? m.id : undefined);
+      }
+    }
+    if (options.length > 0) return options;
+  }
+
+  const text = typeof result === 'string' ? result : JSON.stringify(result ?? '');
+
+  // Markdown bullet shape
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('-')) continue;
+    const nameMatch = trimmed.match(/\*\*([^*]+)\*\*/);
+    if (!nameMatch) continue;
+    const name = nameMatch[1].trim();
+    let type = classify(name);
+    if (type === 'UPI' && trimmed.toLowerCase().includes('scan qr')) type = 'QR';
+    const idMatch = trimmed.match(/`([^`]+)`/);
+    push(name, type, type === 'UPI' && idMatch ? idMatch[1].trim() : undefined);
+  }
+  if (options.length > 0) return options;
+
+  // Legacy comma-separated fallback ("Payment methods: UPI, Cash on Delivery")
+  const methodsMatch = text.match(/(?:payment\s*(?:methods?|options?)|available\s*(?:methods?|options?))\s*:?\s*(.+?)(?:\n|$)/i);
+  if (methodsMatch) {
+    for (const name of methodsMatch[1].split(/,\s*/).map(s => s.trim()).filter(Boolean)) {
+      push(name, classify(name));
+    }
+  }
+  return options;
 }
 
 export interface TrackingInfo {
@@ -368,6 +447,8 @@ export class SwiggyMCPClient {
   private _useMCP: boolean;
   private onToolCall: ToolCallLogger | null = null;
   private mcpServerUrl: string;
+  /** structuredContent from the most recent tool call (if the server sent one) */
+  public lastStructuredContent: Record<string, unknown> | null = null;
 
   constructor(useMCP: boolean = true, domain: 'food' | 'im' = 'food') {
     this._useMCP = useMCP;
@@ -497,6 +578,14 @@ export class SwiggyMCPClient {
       });
 
       const durationMs = Date.now() - start;
+
+      // Capture structuredContent (MCP spec) — carries machine-readable fields
+      // like orderId/paasId that are not in the human-readable text blocks.
+      const sc = (result as any).structuredContent;
+      this.lastStructuredContent = sc && typeof sc === 'object' ? sc : null;
+      if (this.lastStructuredContent) {
+        console.log(`[MCP] ${toolName} structuredContent:`, JSON.stringify(this.lastStructuredContent).substring(0, 600));
+      }
 
       // MCP SDK returns { content: [{ type, text }] } — extract the data
       let data: T | undefined = undefined;
@@ -683,8 +772,12 @@ export class SwiggyMCPClient {
   }
 
   /** Get full menu for a restaurant */
-  async getRestaurantMenu(restaurantId: string, addressId: string): Promise<any> {
-    const result = await this.callTool<any>('get_restaurant_menu', { restaurantId, addressId });
+  async getRestaurantMenu(restaurantId: string, addressId: string, page?: number): Promise<any> {
+    const result = await this.callTool<any>('get_restaurant_menu', { 
+      restaurantId, 
+      addressId,
+      ...(page ? { page } : {})
+    });
     console.log('[MCP] get_restaurant_menu raw result type:', typeof result);
     return result;
   }
@@ -739,11 +832,64 @@ export class SwiggyMCPClient {
     return this.callTool<any>('apply_food_coupon', { couponCode, addressId });
   }
 
-  /** Place a food order */
-  async placeFoodOrder(addressId: string, paymentMethod?: string): Promise<any> {
+  /**
+   * Place a food order.
+   * Per the get_payment_options contract:
+   *   - mobile UPI app  → paymentMethod="UPI" + intentApp=<picked app id, byte-for-byte>
+   *   - desktop scan-QR → paymentMethod="UPI" + generateUPIQR=true
+   *   - cash            → paymentMethod="Cash"
+   */
+  async placeFoodOrder(addressId: string, paymentMethod?: string, intentApp?: string, generateUPIQR?: boolean, vpa?: string): Promise<any> {
     const params: Record<string, unknown> = { addressId };
-    if (paymentMethod) params.paymentMethod = paymentMethod;
+    if (intentApp || generateUPIQR) {
+      // Any intent-app or QR selection is a UPI payment regardless of display name
+      // (e.g. "Google Pay", "PhonePe UPI", "Pay with QR")
+      params.paymentMethod = 'UPI';
+    } else if (paymentMethod) {
+      let normalized = paymentMethod.trim();
+      const lower = normalized.toLowerCase();
+      if (lower.includes('cash') || lower.includes('cod') || lower.includes('delivery')) {
+        normalized = 'Cash';
+      } else if (lower.includes('upi') || lower.includes('qr')) {
+        normalized = 'UPI';
+      }
+      params.paymentMethod = normalized;
+    }
+    if (intentApp) params.intentApp = intentApp;
+    if (generateUPIQR) params.generateUPIQR = true;
+    if (vpa) params.vpa = vpa;
+    console.log(`[MCP] Calling tool place_food_order with params:`, JSON.stringify(params));
     return this.callTool<any>('place_food_order', params);
+  }
+
+  /** Get available payment options for the current cart */
+  async getPaymentOptions(addressId?: string): Promise<any> {
+    const params: Record<string, unknown> = {};
+    if (addressId) params.addressId = addressId;
+    return this.callTool<any>('get_payment_options', params);
+  }
+
+  /** Check status of an in-flight UPI payment */
+  async checkPaymentStatus(paasId: string, orderId?: string, addressId?: string, cartId?: string, lat?: number, lng?: number): Promise<any> {
+    const params: Record<string, unknown> = {};
+    if (paasId) params.paasId = paasId;
+    if (orderId) params.orderId = orderId;
+    if (addressId) params.addressId = addressId;
+    if (cartId) params.cartId = cartId;
+    if (lat !== undefined) params.lat = lat;
+    if (lng !== undefined) params.lng = lng;
+    return this.callTool<any>('check_payment_status', params);
+  }
+
+  /** Confirm/finalize a placed order (required for UPI flow) */
+  async confirmOrder(orderId: string, addressId?: string, lat?: number, lng?: number, cartId?: string, paasId?: string): Promise<any> {
+    const params: Record<string, unknown> = { orderId };
+    if (addressId) params.addressId = addressId;
+    if (lat !== undefined) params.lat = lat;
+    if (lng !== undefined) params.lng = lng;
+    if (cartId) params.cartId = cartId;
+    if (paasId) params.paasId = paasId;
+    return this.callTool<any>('confirm_order', params);
   }
 
   /** Track an active order */

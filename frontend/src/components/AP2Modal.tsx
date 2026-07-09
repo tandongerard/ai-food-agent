@@ -2,6 +2,13 @@ import React from 'react';
 import { Shield, CheckCircle2, Loader2, CreditCard, User, Store, Package } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
+export interface PaymentOption {
+  name: string;
+  type: 'UPI' | 'QR' | 'Cash';
+  intentApp?: string;
+  vpa?: string;
+}
+
 interface FeastOrderAP2 {
   restaurant: string;
   items: Array<{ name: string; price: number; quantity: number }>;
@@ -26,10 +33,23 @@ interface AP2ModalProps {
   discount?: number;
   toPay?: number;
   paymentMethod?: string;
+  availablePaymentMethods?: PaymentOption[];
+  paymentNote?: string;
+  paymentPendingInfo?: {
+    orderId: string;
+    paasId: string;
+    paymentUrl: string;
+    paymentMethod: string;
+    intentApp?: string;
+    qrRequested?: boolean;
+  } | null;
+  subtotal?: number;
+  deliveryFee?: number;
+  taxes?: number;
   feastOrders?: FeastOrderAP2[];
   grandTotal?: number;
   alignedEta?: number;
-  onApprove: () => void;
+  onApprove: (selectedPaymentOption?: PaymentOption) => void;
   onDecline: () => void;
   isApproving?: boolean;
   verificationSteps?: { label: string; status: 'waiting' | 'processing' | 'success' }[];
@@ -45,14 +65,53 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
   discount,
   toPay,
   paymentMethod,
+  availablePaymentMethods = [],
+  paymentNote,
+  paymentPendingInfo,
   feastOrders,
   grandTotal: feastGrandTotal,
   alignedEta,
+  subtotal,
+  deliveryFee,
+  taxes,
   onApprove,
   onDecline,
   isApproving = false,
   verificationSteps = [],
 }) => {
+  // UPI intent apps (gpay://, phonepe://...) only work on a phone. On a
+  // desktop browser, default to the scan-QR option instead.
+  const isDesktop = !/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  const pickDefaultOption = React.useCallback((options: PaymentOption[]): PaymentOption | undefined => {
+    if (options.length === 0) return undefined;
+    if (isDesktop) {
+      return options.find(o => o.type === 'QR') || options.find(o => o.type === 'Cash') || options[0];
+    }
+    return options[0];
+  }, [isDesktop]);
+
+  const [selectedOption, setSelectedOption] = React.useState<PaymentOption | undefined>(
+    pickDefaultOption(availablePaymentMethods)
+  );
+  const [vpaInput, setVpaInput] = React.useState('');
+
+  React.useEffect(() => {
+    if (availablePaymentMethods.length > 0) {
+      setSelectedOption(pickDefaultOption(availablePaymentMethods));
+    }
+  }, [availablePaymentMethods, pickDefaultOption]);
+
+  /** Convert an app-specific intent URI (gpay://upi/pay?..., phonepe://pay?...)
+   *  to a generic upi://pay?... URI that any UPI app can scan as a QR. */
+  const toScannableUpiUrl = (url: string): string | null => {
+    if (url.startsWith('upi://')) return url;
+    const query = url.split('?')[1];
+    if (query && /(^|&)pa=/.test(query)) return `upi://pay?${query}`;
+    return null;
+  };
+
+  console.log('AP2Modal selectedOption:', selectedOption);
+
   if (!isOpen) return null;
 
   const finalAmount = toPay !== undefined ? toPay : amount;
@@ -131,7 +190,79 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
 
           {/* Scrollable Content Container */}
           <div className="flex-1 overflow-y-auto pr-1 mb-4">
-            {!isApproving ? (
+            {paymentPendingInfo ? (
+              <div className="flex flex-col items-center justify-center text-center p-6 bg-white/[0.01] border border-white/[0.04] rounded-2xl space-y-6 my-2">
+                <div className="w-16 h-16 rounded-full bg-swiggy/10 flex items-center justify-center border border-swiggy/30 animate-pulse">
+                  <CreditCard className="w-8 h-8 text-swiggy" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-ink-primary">UPI Payment Pending</h3>
+                  <p className="text-[11px] text-ink-tertiary mt-1">Order ID: {paymentPendingInfo.orderId}</p>
+                </div>
+
+                {(() => {
+                  const rawUrl = paymentPendingInfo.paymentUrl || '';
+                  // QR renders only when the user explicitly chose "Pay with QR".
+                  // For app intents (Google Pay, PhonePe...) we hand off via deeplink.
+                  if (paymentPendingInfo.qrRequested) {
+                    const scannable = rawUrl ? toScannableUpiUrl(rawUrl) : null;
+                    const qrData = scannable || (rawUrl.startsWith('http') ? rawUrl : null);
+                    if (qrData) {
+                      return (
+                        <div className="flex flex-col items-center gap-3">
+                          <div className="p-3 bg-white rounded-2xl shadow-xl">
+                            <img 
+                              src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(qrData)}`} 
+                              alt="Scan QR code to pay" 
+                              className="w-[180px] h-[180px] block"
+                            />
+                          </div>
+                          <p className="text-xs text-ink-secondary leading-relaxed max-w-[240px]">
+                            Scan this QR code with your phone camera or any UPI app (Google Pay, PhonePe, Paytm...) to complete payment.
+                          </p>
+                        </div>
+                      );
+                    }
+                  }
+                  if (rawUrl.includes('://')) {
+                    const appLabel = paymentPendingInfo.paymentMethod && !/^upi$/i.test(paymentPendingInfo.paymentMethod)
+                      ? paymentPendingInfo.paymentMethod
+                      : 'Payment App';
+                    return (
+                      <div className="flex flex-col items-center gap-3 w-full">
+                        <a
+                          href={rawUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="w-full py-3 px-4 rounded-xl bg-swiggy hover:bg-swiggy-dark text-white font-bold transition-colors shadow-glow-swiggy flex items-center justify-center gap-2 text-sm"
+                        >
+                          🚀 Open {appLabel}
+                        </a>
+                        <p className="text-[10px] text-ink-tertiary leading-relaxed max-w-[260px] break-all">
+                          {rawUrl}
+                        </p>
+                        {isDesktop && (
+                          <p className="text-[10px] text-amber-400/90 leading-relaxed max-w-[260px]">
+                            This deeplink opens a UPI app — use it on your phone, or restart with "Pay with QR" on desktop.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="w-full p-4 bg-white/[0.02] border border-white/[0.06] rounded-xl text-center">
+                      <p className="text-xs font-bold text-ink-primary">Complete Payment in Your UPI App</p>
+                      <p className="text-[10px] text-ink-tertiary mt-1 leading-relaxed">Please complete the payment in your default UPI app.</p>
+                    </div>
+                  );
+                })()}
+
+                <div className="flex items-center gap-3 justify-center text-xs text-swiggy font-semibold">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Agent is polling payment status...</span>
+                </div>
+              </div>
+            ) : !isApproving ? (
               <>
                 {/* Transaction Details */}
                 <div className="space-y-3 mb-6">
@@ -227,22 +358,51 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
                 <div className="bg-void/60 rounded-xl p-4 border border-white/[0.06]">
                   {!isFeast && (
                     <>
-                      <div className="flex justify-between items-center mb-2">
-                        <span className="text-xs text-ink-tertiary">Total Amount</span>
-                        <span className="text-sm text-ink-secondary font-medium">₹{amount}</span>
-                      </div>
-                      {discount && discount > 0 ? (
-                        <div className="flex justify-between items-center mb-2">
-                          <span className="text-xs text-ink-tertiary">Item Discount</span>
-                          <span className="text-sm text-accent-swiggy font-medium">-₹{discount}</span>
-                        </div>
-                      ) : null}
-                      {otherCharges > 0.01 ? (
-                        <div className="flex justify-between items-center mb-3">
-                          <span className="text-xs text-ink-tertiary">GST & Other Charges</span>
-                          <span className="text-sm text-ink-secondary font-medium">₹{otherCharges.toFixed(2)}</span>
-                        </div>
-                      ) : null}
+                      {subtotal !== undefined ? (
+                        <>
+                          <div className="flex justify-between items-center mb-2">
+                            <span className="text-xs text-ink-tertiary">Item Total</span>
+                            <span className="text-sm text-ink-secondary font-medium">₹{subtotal.toFixed(0)}</span>
+                          </div>
+                          {discount !== undefined && discount > 0 ? (
+                            <div className="flex justify-between items-center mb-2">
+                              <span className="text-xs text-accent-swiggy">🏷 Coupon Discount</span>
+                              <span className="text-sm text-accent-swiggy font-medium">-₹{discount.toFixed(0)}</span>
+                            </div>
+                          ) : null}
+                          <div className="flex justify-between items-center mb-2">
+                            <span className="text-xs text-ink-tertiary">Delivery Fee</span>
+                            <span className={`text-sm font-medium ${deliveryFee !== undefined && deliveryFee > 0 ? 'text-ink-secondary' : 'text-emerald'}`}>
+                              {deliveryFee !== undefined && deliveryFee > 0 ? `₹${deliveryFee.toFixed(0)}` : 'FREE'}
+                            </span>
+                          </div>
+                          {taxes !== undefined && taxes > 0 ? (
+                            <div className="flex justify-between items-center mb-3">
+                              <span className="text-xs text-ink-tertiary">GST & Charges</span>
+                              <span className="text-sm text-ink-secondary font-medium">₹{taxes.toFixed(0)}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex justify-between items-center mb-2">
+                            <span className="text-xs text-ink-tertiary">Total Amount</span>
+                            <span className="text-sm text-ink-secondary font-medium">₹{amount}</span>
+                          </div>
+                          {discount && discount > 0 ? (
+                            <div className="flex justify-between items-center mb-2">
+                              <span className="text-xs text-ink-tertiary">Item Discount</span>
+                              <span className="text-sm text-accent-swiggy font-medium">-₹{discount}</span>
+                            </div>
+                          ) : null}
+                          {otherCharges > 0.01 ? (
+                            <div className="flex justify-between items-center mb-3">
+                              <span className="text-xs text-ink-tertiary">GST & Other Charges</span>
+                              <span className="text-sm text-ink-secondary font-medium">₹{otherCharges.toFixed(2)}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      )}
                     </>
                   )}
                   <div className={`${!isFeast ? 'border-t border-white/[0.06] pt-3' : ''} flex flex-col items-center`}>
@@ -255,6 +415,91 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
                     </span>
                   </div>
                 </div>
+
+                {/* Scheduled-order payment note */}
+                {paymentNote && (
+                  <div className="mt-4 flex items-start gap-2 p-3 rounded-xl bg-swiggy/10 border border-swiggy/25">
+                    <span className="text-base leading-none mt-0.5">⏰</span>
+                    <p className="text-xs text-ink-secondary leading-relaxed">{paymentNote}</p>
+                  </div>
+                )}
+
+                {/* Payment Option Picker */}
+                {availablePaymentMethods && availablePaymentMethods.length > 0 && (
+                  <div className="mt-4 mb-2">
+                    <h3 className="text-xs font-semibold text-ink-tertiary uppercase tracking-wider mb-3">Select Payment Method</h3>
+                    <div className="grid grid-cols-2 gap-2">
+                      {availablePaymentMethods.map((option, idx) => {
+                        const isSelected = selectedOption?.name === option.name;
+                        let displayLabel = option.name;
+                        let displayIcon = "💳";
+                        if (option.type === 'Cash') {
+                          displayIcon = "💵";
+                        } else if (option.type === 'QR') {
+                          displayIcon = "💻";
+                        } else if (option.name.toLowerCase().includes('google') || option.name.toLowerCase().includes('gpay')) {
+                          displayIcon = "📱";
+                          displayLabel = "Google Pay";
+                        } else if (option.name.toLowerCase().includes('phonepe')) {
+                          displayIcon = "📱";
+                          displayLabel = "PhonePe";
+                        } else if (option.name.toLowerCase().includes('paytm')) {
+                          displayIcon = "📱";
+                          displayLabel = "Paytm";
+                        } else if (option.name.toLowerCase().includes('bhim')) {
+                          displayIcon = "📱";
+                          displayLabel = "BHIM";
+                        } else if (option.name.toLowerCase().includes('cred')) {
+                          displayIcon = "📱";
+                          displayLabel = "CRED";
+                        } else if (option.name.toLowerCase().includes('super')) {
+                          displayIcon = "📱";
+                          displayLabel = "super.money";
+                        } else if (option.type === 'UPI') {
+                          displayIcon = "📱";
+                        }
+
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setSelectedOption(option)}
+                            className={`flex items-center gap-3 p-3 rounded-xl border text-left transition-all duration-200 ${
+                              isSelected
+                                ? 'bg-swiggy/15 border-swiggy shadow-glow-swiggy'
+                                : 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.04]'
+                            }`}
+                          >
+                            <span className="text-xl">{displayIcon}</span>
+                            <div className="min-w-0 flex-1">
+                              <span className="text-xs font-bold text-ink-primary block truncate">{displayLabel}</span>
+                              <span className="text-[9px] text-ink-tertiary block truncate">
+                                {option.type === 'Cash' ? 'Pay on Delivery'
+                                  : option.type === 'QR' ? 'Scan QR Code'
+                                  : isDesktop ? 'UPI App — scan QR with phone' : 'UPI Intent App'}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {selectedOption?.type?.toUpperCase() === 'UPI' && (
+                      <div className="mt-4">
+                        <label className="text-xs text-ink-tertiary block mb-2">Enter UPI ID (for Collect Request)</label>
+                        <input
+                          type="text"
+                          className="w-full bg-void/60 border border-white/[0.06] rounded-xl p-3 text-sm text-ink-primary placeholder:text-white/20 focus:outline-none focus:border-swiggy"
+                          placeholder="e.g. user@okicici"
+                          value={vpaInput}
+                          onChange={(e) => setVpaInput(e.target.value)}
+                        />
+                        <p className="text-[10px] text-ink-tertiary mt-2">
+                          Provide your UPI ID to receive a payment popup on your phone.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             ) : (
               /* Verification Steps */
@@ -303,12 +548,12 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
           </div>
 
           {/* Fixed Footer (Actions & Warning) */}
-          {!isApproving && (
+          {!isApproving && !paymentPendingInfo && (
             <>
               {/* Warning */}
               <p className="text-[11px] text-ink-tertiary text-center mb-4 leading-relaxed flex-shrink-0">
                 This will place a <strong className="text-ink-secondary">real order</strong> on Swiggy via MCP.
-                Payment via <strong className="text-ink-secondary">{paymentMethod || 'auto-selected method'}</strong>.
+                Payment via <strong className="text-ink-secondary">{selectedOption?.name || paymentMethod || 'auto-selected method'}</strong>.
               </p>
 
               {/* Actions */}
@@ -316,8 +561,10 @@ const AP2Modal: React.FC<AP2ModalProps> = ({
                 <button onClick={onDecline} className="btn-decline flex-1">
                   Decline
                 </button>
-                <button onClick={onApprove} className="btn-approve flex-1">
-                  Approve & Order
+                <button onClick={() => onApprove(selectedOption ? { ...selectedOption, vpa: vpaInput.trim() || undefined } : undefined)} className="btn-approve flex-1">
+                  {selectedOption?.type === 'QR' ? 'Generate QR & Pay'
+                    : selectedOption?.type === 'UPI' ? 'Approve & Pay'
+                    : 'Approve & Order'}
                 </button>
               </div>
             </>
